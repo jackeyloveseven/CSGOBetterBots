@@ -6,7 +6,14 @@
 #include <eItems>
 #include <PTaH>
 #include <bot_steamids>
-#include <kento_rankme/rankme>
+// #include <kento_rankme/rankme>   // 本地环境无此 include; 下方用空实现替代(仅 StatTrak 计数, bot 不需要)
+
+// 空实现: 原 RankMe native 会填 42 个武器的击杀数, 本地 bot 不需要 StatTrak
+stock void RankMe_GetWeaponStats(int client, int[] iWeaponsReturn)
+{
+	for (int i = 0; i < 42; i++)
+		iWeaponsReturn[i] = 0;
+}
 #include <smlib>
 #include <modelch>
 
@@ -106,6 +113,11 @@ ConVar g_cvPatchComboChance;
 ConVar g_cvGloveWearMin;
 ConVar g_cvGloveWearMax;
 ConVar g_cvCustomContent;
+ConVar g_cvSkinPoolSize;
+
+ArrayList g_aMapSkinPool[MAX_WEAPON_DEFS] = { null, ... };
+StringMap g_hStatTrakSkins;
+StringMap g_hSouvenirSkins;
 
 int g_iWeaponToRankMe[1024];
 
@@ -169,7 +181,11 @@ public void OnPluginStart()
 	g_cvGloveWearMin = CreateConVar("sm_botinv_glove_wear_min", "0.06", "Minimum glove wear float.", _, true, 0.0, true, 1.0);
 	g_cvGloveWearMax = CreateConVar("sm_botinv_glove_wear_max", "0.80", "Maximum glove wear float.", _, true, 0.0, true, 1.0);
 	g_cvCustomContent = CreateConVar("sm_botinv_custom_content", "1", "Enable custom content (custom knives, skins with def index >= 1300).", _, true, 0.0, true, 1.0);
+	g_cvSkinPoolSize = CreateConVar("sm_botinv_skin_pool_size", "2", "Maximum unique skins per weapon pooled on each map (0 = unlimited, reduces 32-bit VA .vtf pressure).", _, true, 0.0, true, 16.0);
 	
+	g_hStatTrakSkins = new StringMap();
+	g_hSouvenirSkins = new StringMap();
+
 	AutoExecConfig(true, "bot_inventory");
 	
 	g_cvCustomContent.AddChangeHook(OnCustomContentChanged);
@@ -347,6 +363,71 @@ public void BuildSkinsArrayList()
 			g_aCTAgents.Push(iAgentDefIndex);
 		}
 	}
+
+	BuildCrateSkinLookup();
+	RebuildMapSkinPool();
+}
+
+void BuildCrateSkinLookup()
+{
+	if (g_hStatTrakSkins == null)
+		g_hStatTrakSkins = new StringMap();
+	if (g_hSouvenirSkins == null)
+		g_hSouvenirSkins = new StringMap();
+
+	g_hStatTrakSkins.Clear();
+	g_hSouvenirSkins.Clear();
+
+	int iCrateCount = eItems_GetCratesCount();
+	char szCrateName[128], szKey[32];
+	eItems_CrateItem eCrateItem;
+
+	for (int iCrateNum = 0; iCrateNum < iCrateCount; iCrateNum++)
+	{
+		int iCrateDefIndex = eItems_GetCrateDefIndexByCrateNum(iCrateNum);
+		int iCrateItemsCount = eItems_GetCrateItemsCountByDefIndex(iCrateDefIndex);
+		eItems_GetCrateDisplayNameByCrateNum(iCrateNum, szCrateName, sizeof(szCrateName));
+
+		bool bIsCase = (StrContains(szCrateName, "Case") != -1);
+		bool bIsSouvenir = (!bIsCase && StrContains(szCrateName, "Souvenir") != -1);
+		if (!bIsCase && !bIsSouvenir)
+			continue;
+
+		for (int iItem = 0; iItem < iCrateItemsCount; iItem++)
+		{
+			eItems_GetCrateItemByDefIndex(iCrateDefIndex, iItem, eCrateItem, sizeof(eItems_CrateItem));
+			Format(szKey, sizeof(szKey), "%d:%d", eCrateItem.WeaponDefIndex, eCrateItem.SkinDefIndex);
+			if (bIsCase)
+				g_hStatTrakSkins.SetValue(szKey, 1);
+			else
+				g_hSouvenirSkins.SetValue(szKey, 1);
+		}
+	}
+}
+
+void RebuildMapSkinPool()
+{
+	int iPoolLimit = (g_cvSkinPoolSize != null) ? g_cvSkinPoolSize.IntValue : 2;
+	for (int iWeapon = 0; iWeapon < g_iWeaponCount && iWeapon < MAX_WEAPON_DEFS; iWeapon++)
+	{
+		if (g_aMapSkinPool[iWeapon] != null)
+		{
+			delete g_aMapSkinPool[iWeapon];
+			g_aMapSkinPool[iWeapon] = null;
+		}
+		if (iPoolLimit <= 0 || g_aWeaponSkins[iWeapon] == null || g_aWeaponSkins[iWeapon].Length <= 1)
+			continue;
+
+		g_aMapSkinPool[iWeapon] = new ArrayList();
+		int iLen = g_aWeaponSkins[iWeapon].Length;
+		int iPickCount = (iPoolLimit < iLen) ? iPoolLimit : iLen;
+		for (int k = 0; k < iPickCount; k++)
+		{
+			int iSkin = g_aWeaponSkins[iWeapon].Get(Math_GetRandomInt(0, iLen - 1));
+			if (g_aMapSkinPool[iWeapon].FindValue(iSkin) == -1)
+				g_aMapSkinPool[iWeapon].Push(iSkin);
+		}
+	}
 }
 
 Action OnEndOfMatchAllPlayersData(UserMsg iMsgId, Protobuf hMessage, const int[] iPlayers, int iPlayersNum, bool bReliable, bool bInit)
@@ -494,6 +575,9 @@ public void OnMapStart()
 	
 	g_iNextIDLow = 2048;
 	g_iNextIDHigh = 16384;
+
+	if (eItems_AreItemsSynced() && g_iWeaponCount > 0)
+		RebuildMapSkinPool();
 }
 
 public void OnClientPostAdminCheck(int client)
@@ -553,9 +637,12 @@ public void OnClientPostAdminCheck(int client)
 			for (int iWeapon = 0; iWeapon < g_iWeaponCount; iWeapon++)
 			{
 				int iWeaponDefIndex = eItems_GetWeaponDefIndexByWeaponNum(iWeapon);
-				int iRandomWeaponSkin = Math_GetRandomInt(0, g_aWeaponSkins[iWeapon].Length - 1);
+				ArrayList aPool = (iWeapon < MAX_WEAPON_DEFS && g_aMapSkinPool[iWeapon] != null && g_aMapSkinPool[iWeapon].Length > 0)
+					? g_aMapSkinPool[iWeapon]
+					: g_aWeaponSkins[iWeapon];
+				int iRandomWeaponSkin = (aPool != null && aPool.Length > 0) ? Math_GetRandomInt(0, aPool.Length - 1) : -1;
 				if (iRandomWeaponSkin != -1)
-					g_iSkinDefIndex[client][iWeaponDefIndex] = g_aWeaponSkins[iWeapon].Get(iRandomWeaponSkin);
+					g_iSkinDefIndex[client][iWeaponDefIndex] = aPool.Get(iRandomWeaponSkin);
 				
 				g_iItemIDHigh[client][iWeaponDefIndex] = g_iNextIDHigh++;
 				g_iItemIDLow[client][iWeaponDefIndex] = g_iNextIDLow++;
@@ -566,36 +653,16 @@ public void OnClientPostAdminCheck(int client)
 				
 				g_bUseStatTrak[client][iWeaponDefIndex] = false;
 				g_bUseSouvenir[client][iWeaponDefIndex] = false;
-				
-				for (int iCrateNum = 0; iCrateNum < eItems_GetCratesCount(); iCrateNum++)
-				{
-					char szCrateName[128];
-					int iCrateDefIndex = eItems_GetCrateDefIndexByCrateNum(iCrateNum);
-					int iCrateItemsCount = eItems_GetCrateItemsCountByDefIndex(iCrateDefIndex);
-					eItems_GetCrateDisplayNameByCrateNum(iCrateNum, szCrateName, sizeof(szCrateName));
-					eItems_CrateItem eCrateItem;
-					
-					if(StrContains(szCrateName, "Case") != -1)
-					{
-						for(int iItem = 0; iItem < iCrateItemsCount; iItem++)
-						{
-							eItems_GetCrateItemByDefIndex(iCrateDefIndex, iItem, eCrateItem, sizeof(eItems_CrateItem));
-							
-							if((eCrateItem.SkinDefIndex == g_iSkinDefIndex[client][iWeaponDefIndex] && eCrateItem.WeaponDefIndex == iWeaponDefIndex) || eItems_IsDefIndexKnife(iWeaponDefIndex) || (g_cvCustomContent.BoolValue && g_iSkinDefIndex[client][iWeaponDefIndex] >= CUSTOM_SKIN_DEF_INDEX))
-								g_bUseStatTrak[client][iWeaponDefIndex] = IsItMyChance(g_cvStatTrakChance.FloatValue);
-						}
-					}
-					else if(StrContains(szCrateName, "Souvenir") != -1)
-					{
-						for(int iItem = 0; iItem < iCrateItemsCount; iItem++)
-						{
-							eItems_GetCrateItemByDefIndex(iCrateDefIndex, iItem, eCrateItem, sizeof(eItems_CrateItem));
-							
-							if((eCrateItem.SkinDefIndex == g_iSkinDefIndex[client][iWeaponDefIndex] && eCrateItem.WeaponDefIndex == iWeaponDefIndex))
-								g_bUseSouvenir[client][iWeaponDefIndex] = IsItMyChance(g_cvSouvenirChance.FloatValue);
-						}
-					}
-			    }
+
+				char szSkinKey[32];
+				Format(szSkinKey, sizeof(szSkinKey), "%d:%d", iWeaponDefIndex, g_iSkinDefIndex[client][iWeaponDefIndex]);
+				int iDummy;
+
+				if (eItems_IsDefIndexKnife(iWeaponDefIndex) || (g_cvCustomContent.BoolValue && g_iSkinDefIndex[client][iWeaponDefIndex] >= CUSTOM_SKIN_DEF_INDEX) || (g_hStatTrakSkins != null && g_hStatTrakSkins.GetValue(szSkinKey, iDummy)))
+					g_bUseStatTrak[client][iWeaponDefIndex] = IsItMyChance(g_cvStatTrakChance.FloatValue);
+
+				if (g_hSouvenirSkins != null && g_hSouvenirSkins.GetValue(szSkinKey, iDummy))
+					g_bUseSouvenir[client][iWeaponDefIndex] = IsItMyChance(g_cvSouvenirChance.FloatValue);
 				
 				g_iRndStickerCombo[client][iWeaponDefIndex] = g_bUseStickerCombo[client][iWeaponDefIndex] ? Math_GetRandomInt(1, 14) : Math_GetRandomInt(1, 2);
 				
@@ -733,7 +800,10 @@ public Action SDK_OnWeaponEquip(int client, int iWeapon)
         hPack.WriteCell(GetClientUserId(client));
         hPack.WriteCell(EntIndexToEntRef(iWeapon));
 
-        CreateTimer(0.1, Timer_MapWeaponEquipped, hPack);
+        // 必须禁止跨地图存活：SourceMod 的定时器默认会跨 changelevel 保留，
+        // 换图后 entRef 会指向被回收复用的实体，这个回调就会把
+        // m_OriginalOwnerXuidLow/High 写到无关实体上，再调一次 SDKCall(g_hForceUpdate)。
+        CreateTimer(0.1, Timer_MapWeaponEquipped, hPack, TIMER_FLAG_NO_MAPCHANGE);
     }
     return Plugin_Continue;
 }
@@ -764,6 +834,9 @@ public Action Timer_MapWeaponEquipped(Handle hTimer, DataPack hPack)
 
 public Action Event_OnRoundStart(Event eEvent, const char[] szName, bool bDontBroadcast)
 {
+	// 修复: 每回合清空, 否则 g_aMapWeapons 会跨回合无限累积(内存泄漏)
+	g_aMapWeapons.Clear();
+
 	char szWeaponClassname[64];
 	for(int i = MaxClients; i < GetMaxEntities(); i++)
 	{
@@ -977,7 +1050,8 @@ void SetWeaponProps(int client, int iEntity)
 		SetEntPropEnt(iEntity, Prop_Send, "m_hOwnerEntity", client);
 		SetEntPropEnt(iEntity, Prop_Send, "m_hPrevOwner", -1);
 		
-		SDKCall(g_hForceUpdate, client, -1);
+		if (!IsFakeClient(client))
+			SDKCall(g_hForceUpdate, client, -1);
 	}
 }
 
@@ -1012,7 +1086,8 @@ public void GivePlayerGloves(int client)
 		SetEntPropEnt(client, Prop_Send, "m_hMyWearables", iEntity);
 		SetEntProp(client, Prop_Send, "m_nBody", 1);
 		
-		SDKCall(g_hForceUpdate, client, -1);
+		if (!IsFakeClient(client))
+			SDKCall(g_hForceUpdate, client, -1);
 	}
 }
 
@@ -1020,8 +1095,9 @@ public void OnClientDisconnect(int client)
 {
 	if (IsValidClient(client))
 	{
-		SDKUnhook(client, SDKHook_OnTakeDamageAlive, OnTakeDamageAlive);
-		SDKUnhook(client, SDKHook_WeaponEquip, SDK_OnWeaponEquip);
+		// 不在断线时 SDKUnhook：SourceHook 的移除是"立即 free + 仅按指针相等清 CHookContext+0x10/+0x0C、
+		// 但不同步 m_State"，在可能处于回调栈内的时机解钩会让在途调用读到已释放的节点。
+		// SDKHooks 扩展会在实体销毁时自动清理该实体的钩子表，这里不需要重复解钩。
 	}
 	
 	ResetClientData(client);

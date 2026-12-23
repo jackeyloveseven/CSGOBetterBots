@@ -61,8 +61,25 @@ const float HalfHumanHeight = 36.0;
 char g_szCrosshairCode[MAXPLAYERS+1][35], g_szPreviousBuy[MAXPLAYERS+1][128];
 bool g_bIsBombScenario, g_bIsHostageScenario, g_bFreezetimeEnd, g_bBombPlanted, g_bHalftimeSwitch, g_bIsCompetitive;
 bool g_bForceT, g_bForceCT;
-bool g_bUseCZ75[MAXPLAYERS+1], g_bUseUSP[MAXPLAYERS+1], g_bUseM4A1S[MAXPLAYERS+1], g_bDontSwitch[MAXPLAYERS+1], g_bDropWeapon[MAXPLAYERS+1], g_bHasGottenDrop[MAXPLAYERS+1], g_bCheapDrop[MAXPLAYERS+1], g_bBuyingCheapDrop[MAXPLAYERS+1];
+bool g_bUseCZ75[MAXPLAYERS+1], g_bUseUSP[MAXPLAYERS+1], g_bUseM4A1S[MAXPLAYERS+1], g_bDropWeapon[MAXPLAYERS+1], g_bHasGottenDrop[MAXPLAYERS+1], g_bCheapDrop[MAXPLAYERS+1], g_bBuyingCheapDrop[MAXPLAYERS+1];
 bool g_bIsProBot[MAXPLAYERS+1], g_bThrowGrenade[MAXPLAYERS+1], g_bUncrouch[MAXPLAYERS+1];
+float g_fDontSwitchUntil[MAXPLAYERS+1];
+Handle g_hDontForceThrowTimer[MAXPLAYERS+1];
+float g_fNadeSolvedOrigin[MAXPLAYERS+1][3];
+bool g_bRoundEndResetDone;
+// 本回合购买去重：Timer_CheckPlayer 每秒跑一次，不加标记会对同一个 bot
+// 每秒重复下发同一条 buy 命令（冻结 15s × 9 bot ≈ 每回合上千条无效购买）
+bool g_bBoughtGear[MAXPLAYERS+1], g_bBoughtNade[MAXPLAYERS+1], g_bBoughtPistol[MAXPLAYERS+1];
+// sm_mark 派兵后用于定期重申移动目标（SmartBotMoveTo 只下一次，bot 到点会停住）
+Handle g_hSquadTimer[MAXPLAYERS+1];
+float g_fSquadPos[MAXPLAYERS+1][3];
+// 上一次向该 bot 下发 SmartBotMoveTo 的游戏时间；用于给 0.5 秒的 Timer_MoveToBomb 限流。
+// 不限流时 10 个 bot 每秒会触发 20 次导航路径重算，是引擎侧内存/CPU 的主要放大器。
+float g_fLastMoveIssue[MAXPLAYERS+1];
+// 派兵去包点时的停滞检测：连续若干次距离没有明显缩短，就认定这个点走不到，
+// 释放在 bot 自己的任务逻辑，避免无限原地打转。
+float g_fSquadLastDist[MAXPLAYERS+1];
+int   g_iSquadStall[MAXPLAYERS+1];
 int g_iProfileRank[MAXPLAYERS+1], g_iPlayerColor[MAXPLAYERS+1], g_iTarget[MAXPLAYERS+1], g_iPrevTarget[MAXPLAYERS+1], g_iDoingSmokeNum[MAXPLAYERS+1], g_iActiveWeapon[MAXPLAYERS+1];
 int g_iCurrentRound, g_iRoundsPlayed, g_iCTScore, g_iTScore;
 int g_iProfileRankOffset, g_iPlayerColorOffset;
@@ -74,6 +91,13 @@ float g_fLookAngleMaxAccel[MAXPLAYERS+1], g_fReactionTime[MAXPLAYERS+1], g_fAggr
 float g_fBombPos[3];
 bool g_bNadeResolved[MAXPLAYERS+1];
 int g_iNadeSolveDefIndex[MAXPLAYERS+1];
+
+// ===== 战术指挥（sm_mark）=====
+float g_fSiteA[3], g_fSiteB[3];
+bool  g_bSitesReady;
+int   g_iMarkCount;
+float g_fLastMark;
+int   g_iSquadTarget[MAXPLAYERS+1];   // 0=未指派 1=A 2=B
 ConVar g_cvGameMode;
 ConVar g_cvGameType;
 ConVar g_cvRecoilScale;
@@ -85,6 +109,16 @@ ConVar g_cvFreezeTime;
 ConVar g_cvGravity;
 ConVar g_cvMolotovDetonateTime;
 ConVar g_cvMolotovMaxSlope;
+
+// ===== 高频开销开关（用于二分定位崩溃触发源；0 = 关闭该部分）=====
+// bs_think    每帧 SDKHook_ThinkPost 回调，量级最高
+// bs_timers   0.5~1 秒的重复 timer（买枪 / 找包 / 丢枪）
+// bs_detours  6 个 DHook detour（bot 感知 / 瞄准 / 狙击判定）
+// 修改后需 changelevel 或重载插件才生效（SDKHook / timer 在 OnMapStart 安装）。
+ConVar g_cvEnableThink;
+ConVar g_cvEnableTimers;
+ConVar g_cvEnableDetours;
+
 Handle g_hBotMoveTo;
 Handle g_hLookupBone;
 Handle g_hGetBonePosition;
@@ -112,9 +146,104 @@ float g_fNextNadeSolve[MAXPLAYERS+1];
 int g_iLastNadeSolveTick = -1, g_iLastNadeSolveClient = -1, g_iNadeSolvesThisTick;
 #define NADE_SOLVE_FAIL_COOLDOWN 2.0
 // CPU 优化：骨骼索引缓存（按模型索引失效），避免每次瞄准都做字符串骨骼查找 SDKCall
-#define BONE_CACHE_SIZE 24
+#define BONE_CACHE_SIZE 12
 int g_iBoneCache[MAXPLAYERS+1][BONE_CACHE_SIZE];
 int g_iBoneCacheModel[MAXPLAYERS+1];
+// CPU 优化（VPROF 实测）：同 tick 内 9 个 Bot 查询同一玩家头部坐标只触发 1 次 GetBonePosition/SetupBones
+int g_iHeadPosTick[MAXPLAYERS+1];
+float g_fCachedHeadPos[MAXPLAYERS+1][3];
+
+// ===== AI 回合战术导演与对枪变招系统 =====
+ConVar g_cvEnableTactics;
+ConVar g_cvTacticsAnnounce;
+ConVar g_cvNadeLineupChance;
+
+enum TacticPoint
+{
+	TP_T_A_MAIN = 0,
+	TP_T_A_SPLIT,
+	TP_T_MID,
+	TP_T_B_MAIN,
+	TP_T_B_SPLIT,
+	TP_CT_PUSH_A,
+	TP_CT_PUSH_MID,
+	TP_CT_PUSH_B,
+	TP_CT_FLANK,
+	TP_COUNT
+}
+
+enum TPlaybook
+{
+	TPLAY_NONE = 0,
+	TPLAY_RUSH_A,
+	TPLAY_RUSH_B,
+	TPLAY_DEFAULT_A,
+	TPLAY_DEFAULT_B,
+	TPLAY_SPLIT_A,
+	TPLAY_SPLIT_B,
+	TPLAY_FAKE_A_TO_B,
+	TPLAY_FAKE_B_TO_A,
+	TPLAY_LURK_A,
+	TPLAY_LURK_B
+}
+
+enum CTPlaybook
+{
+	CTPLAY_NONE = 0,
+	CTPLAY_STANDARD,
+	CTPLAY_PUSH_A,
+	CTPLAY_PUSH_MID,
+	CTPLAY_PUSH_B,
+	CTPLAY_STACK_A,
+	CTPLAY_STACK_B,
+	CTPLAY_MID_CONTEST
+}
+
+enum BotRole
+{
+	ROLE_NONE = 0,
+	ROLE_ENTRY,
+	ROLE_SPLIT,
+	ROLE_DEFAULT_HOLD,
+	ROLE_FAKE_DECOY,
+	ROLE_FAKE_WAIT,
+	ROLE_LURKER,
+	ROLE_CT_HOLD,
+	ROLE_CT_PUSHER,
+	ROLE_CT_STACK,
+	ROLE_CT_MID,
+	ROLE_CT_FLANKER
+}
+
+float g_fTacticPts[view_as<int>(TP_COUNT)][3];
+bool g_bHasTacticPt[view_as<int>(TP_COUNT)];
+bool g_bTacticsMapLoaded;
+int g_iSiteAIdx = 0; // 0: g_fSiteA=A, g_fSiteB=B; 1: 反之（由 t_a_main 自动校验）
+
+TPlaybook g_eTPlaybook = TPLAY_NONE;
+TPlaybook g_eLastTPlaybook = TPLAY_NONE;
+CTPlaybook g_eCTPlaybook = CTPLAY_NONE;
+CTPlaybook g_eLastCTPlaybook = CTPLAY_NONE;
+float g_fTExecuteTime;
+bool g_bTExecuteTriggered;
+float g_fCTPushEndTime;
+bool g_bFirstBloodFired;
+
+BotRole g_eBotRole[MAXPLAYERS+1];
+int g_iBotTacticStage[MAXPLAYERS+1]; // 0=未接管/已释放 1=阶段1 2=阶段2
+bool g_bBotHasStage2[MAXPLAYERS+1];
+float g_fBotStage1Goal[MAXPLAYERS+1][3];
+float g_fBotStage2Goal[MAXPLAYERS+1][3];
+RouteType g_eBotStage1Route[MAXPLAYERS+1];
+RouteType g_eBotStage2Route[MAXPLAYERS+1];
+float g_fTacticLastDist[MAXPLAYERS+1];
+int g_iTacticStall[MAXPLAYERS+1];
+
+int g_iCombatStyle[MAXPLAYERS+1]; // 0=蹲射 1=站姿急停点射 2=横移拉枪
+float g_fStrafeEndTime[MAXPLAYERS+1];
+int g_iStrafeDir[MAXPLAYERS+1];
+float g_fLastRetreatHurt[MAXPLAYERS+1];
+bool g_bCTFlankerAssigned;
 
 enum struct NadeLineup
 {
@@ -133,27 +262,15 @@ static const char g_szTopBotNames[][] =
     "sh1ro", "ZywOo", "ropz", "donk", "m0NESY"
 };
 
-static char g_szBoneNames[][] =  {
-	"neck_0", 
-	"pelvis", 
-	"spine_0", 
-	"spine_1", 
-	"spine_2", 
-	"spine_3", 
-	"clavicle_l",
-	"clavicle_r",
-	"arm_upper_L", 
-	"arm_lower_L", 
-	"hand_L", 
-	"arm_upper_R", 
-	"arm_lower_R", 
-	"hand_R", 
-	"leg_upper_L",  
-	"leg_lower_L", 
-	"ankle_L",
-	"leg_upper_R", 
-	"leg_lower_R",
-	"ankle_R"
+static char g_szBoneNames[][] = {
+	"neck_0",
+	"spine_2",
+	"spine_1",
+	"pelvis",
+	"arm_upper_L",
+	"arm_upper_R",
+	"leg_upper_L",
+	"leg_upper_R"
 };
 
 enum RouteType
@@ -264,6 +381,19 @@ public void OnPluginStart()
     g_cvMolotovMaxSlope = FindConVar("weapon_molotov_maxdetonateslope");
     
     g_bIsCompetitive = (g_cvGameMode.IntValue == 1 && g_cvGameType.IntValue == 0);
+
+    g_cvEnableThink = CreateConVar("bs_think", "0",
+        "启用 SDKHook_ThinkPost 回调（内部已 2 秒限流；仅写 bot 等级徽章/队友颜色/准星代码，不影响 AI）", FCVAR_NOTIFY);
+    g_cvEnableTimers = CreateConVar("bs_timers", "1",
+        "启用 0.5~1 秒重复 timer：买枪/找包/下包后拉人（0=关闭）", FCVAR_NOTIFY);
+    g_cvEnableDetours = CreateConVar("bs_detours", "1",
+        "启用 DHook detour：bot 听觉/视线/瞄准点/命中部位/三角函数（0=关闭）", FCVAR_NOTIFY);
+    g_cvEnableTactics = CreateConVar("bs_tactics", "1",
+        "启用回合战术导演与对枪身法变招（0=退回原版随机行为）", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+    g_cvTacticsAnnounce = CreateConVar("bs_tactics_announce", "1",
+        "回合开始向真人玩家播报己方战术剧本（0=关闭）", FCVAR_NOTIFY, true, 0.0, true, 1.0);
+    g_cvNadeLineupChance = CreateConVar("bs_nade_lineup_chance", "65.0",
+        "Bot 路过定点道具位时触发投掷的概率（0-100）", FCVAR_NOTIFY, true, 0.0, true, 100.0);
     
     HookEventEx("round_prestart", OnRoundPreStart);
     HookEventEx("round_start", OnRoundStart);
@@ -272,6 +402,7 @@ public void OnPluginStart()
     
     HookEventEx("player_spawn", OnPlayerSpawn);
     HookEventEx("player_death", OnPlayerDeath);
+    HookEventEx("player_hurt", OnPlayerHurt);
     
     HookEventEx("weapon_zoom", OnWeaponZoom);
     HookEventEx("weapon_fire", OnWeaponFire);
@@ -286,7 +417,26 @@ public void OnPluginStart()
     
     RegConsoleCmd("team", Command_Team);
     RegConsoleCmd("sm_validate_bots", Command_ValidateBots);
+    RegConsoleCmd("sm_mark", Command_Mark, "标记 A/B 方向，按次数派 1~4 个队友过去");
+    RegConsoleCmd("sm_mark_status", Command_MarkStatus, "打印 sm_mark 诊断信息到服务器控制台");
+    RegConsoleCmd("sm_mark_swap", Command_MarkSwap, "交换 A/B 包点标签（每张图最多执行一次）");
+    RegConsoleCmd("sm_bs_status", Command_BSStatus, "打印 bot_stuff 高频开关状态（bs_think/bs_timers/bs_detours）");
+    RegConsoleCmd("sm_tactics_status", Command_TacticsStatus, "打印当前回合战术剧本与各 Bot 角色分配（加 all 看双方）");
 
+    PrintToServer("[bot_stuff] 已加载 build 20261223（CPU/VA 优化 + 回合战术导演 + 对枪变招）");
+
+    // Late-Load 自愈：中途重载插件时恢复在场 Bot 的 Pro 属性与地图战术数据
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (IsValidClient(i))
+        {
+            OnClientPostAdminCheck(i);
+            if (IsFakeClient(i) && IsPlayerAlive(i) && g_bIsProBot[i])
+                ApplyBotProfile(i);
+        }
+    }
+    if (GetClientCount(true) > 0)
+        OnMapStart();
 }
 
 public Action Command_Team(int iClient, int iArgs)
@@ -435,13 +585,33 @@ public void OnMapStart()
     g_bIsBombScenario = (FindEntityByClassname(-1, "func_bomb_target") != -1);
     g_bIsHostageScenario = (FindEntityByClassname(-1, "func_hostage_rescue") != -1);
 
-    CreateTimer(1.0, Timer_CheckPlayer, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
-    CreateTimer(0.5, Timer_MoveToBomb, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+    DetectBombsites();
+    LoadMapTactics(szMap);
+
+    if (g_cvEnableTimers.BoolValue)
+    {
+        CreateTimer(1.0, Timer_CheckPlayer, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+        CreateTimer(0.5, Timer_MoveToBomb, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+        CreateTimer(1.5, Timer_TacticsUpdate, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+        PrintToServer("[bot_stuff] bs_timers=1 已安装 Timer_CheckPlayer / Timer_MoveToBomb / Timer_TacticsUpdate");
+    }
+    else
+    {
+        PrintToServer("[bot_stuff] bs_timers=0 跳过重复 timer");
+    }
 
     g_iPlayerResourceEntity = GetPlayerResourceEntity();
     if (g_iPlayerResourceEntity != -1)
     {
-        SDKHook(g_iPlayerResourceEntity, SDKHook_ThinkPost, OnThinkPost);
+        if (g_cvEnableThink.BoolValue)
+        {
+            SDKHook(g_iPlayerResourceEntity, SDKHook_ThinkPost, OnThinkPost);
+            PrintToServer("[bot_stuff] bs_think=1 已安装 SDKHook_ThinkPost");
+        }
+        else
+        {
+            PrintToServer("[bot_stuff] bs_think=0 跳过每帧 ThinkPost hook");
+        }
     }
     else
     {
@@ -484,8 +654,13 @@ public Action Timer_CheckPlayer(Handle hTimer, any data)
 		bool bHasPrimary = IsValidEntity(iPrimary);
 		int iFriendsWithPrimary = GetFriendsWithPrimary(i);
 
+		// 手枪局：概率购买每回合只掷一次骰子（原来是每秒掷一次，15 秒内会重复买十几遍）
 		if (g_iCurrentRound == 0 || g_iCurrentRound == iHalfRound)
 		{
+			if (g_bBoughtPistol[i])
+				continue;
+			g_bBoughtPistol[i] = true;
+
 			int iRand = Math_GetRandomInt(1, 100);
 			
 			if (iRand <= 2)
@@ -500,18 +675,35 @@ public Action Timer_CheckPlayer(Handle hTimer, any data)
 
 		if (bHasPrimary || (iFriendsWithPrimary >= 1 && !bDefaultPistol))
 		{
-			if (iArmor < 50 || !bHasHelmet)
-				FakeClientCommand(i, "buy vesthelm");
+			// 护甲/拆弹器：只在下发过命令后标记，钱不够时下一轮还能重试
+			if (!g_bBoughtGear[i])
+			{
+				bool bSent = false;
+				if (iArmor < 50 || !bHasHelmet)
+				{
+					FakeClientCommand(i, "buy vesthelm");
+					bSent = true;
+				}
 
-			if (iTeam == CS_TEAM_CT && !bHasDefuser)
-				FakeClientCommand(i, "buy defuser");
+				if (iTeam == CS_TEAM_CT && !bHasDefuser)
+				{
+					FakeClientCommand(i, "buy defuser");
+					bSent = true;
+				}
+
+				if (bSent)
+					g_bBoughtGear[i] = true;
+			}
 
 			float fFreezeWindow = g_cvFreezeTime.FloatValue - 2.0;
 			if (fFreezeWindow < 0.0)
 				fFreezeWindow = 0.0;
 
-			if (GetGameTime() - g_fRoundStart > fFreezeWindow && !g_bFreezetimeEnd)
+			// 投掷物：窗口内只买一次（原来每秒重买一遍，且 flashbang 一次买两颗）
+			if (!g_bBoughtNade[i] && GetGameTime() - g_fRoundStart > fFreezeWindow && !g_bFreezetimeEnd)
 			{
+				g_bBoughtNade[i] = true;
+
 				FakeClientCommand(i, "buy smokegrenade");
 				FakeClientCommand(i, "buy flashbang");
 				FakeClientCommand(i, "buy flashbang");
@@ -571,13 +763,61 @@ public Action Timer_MoveToBomb(Handle hTimer, any data)
 
 		bool bLastManStanding = (g_iAliveCountT == 0 && g_iAliveCountCT == 1);
 
+		// 下包后 CT 分路绕后回防：存活 >= 2 名 CT 时，挑最远 1 名空闲 CT 经绕后点用 SAFEST_ROUTE 夹击
+		int iFlanker = -1;
+		if (g_cvEnableTactics.BoolValue && !g_bCTFlankerAssigned && g_iAliveCountCT >= 2 && !bLastManStanding)
+		{
+			float fMaxDist = -1.0;
+			for (int i = 1; i <= MaxClients; i++)
+			{
+				if (!IsValidClient(i) || !IsFakeClient(i) || !IsPlayerAlive(i) || GetClientTeam(i) != CS_TEAM_CT)
+					continue;
+				if (g_iSquadTarget[i] != 0 || IsDontSwitchActive(i) || GetEntData(i, g_iBotNearbyEnemiesOffset) != 0)
+					continue;
+				TaskType eTask = GetTask(i);
+				if (eTask == DEFUSE_BOMB || eTask == ESCAPE_FROM_BOMB || eTask == ESCAPE_FROM_FLAMES)
+					continue;
+
+				float fD = GetVectorDistance(g_fBotOrigin[i], fC4Pos);
+				if (fD > 1100.0 && fD > fMaxDist)
+				{
+					fMaxDist = fD;
+					iFlanker = i;
+				}
+			}
+			if (iFlanker != -1)
+			{
+				g_bCTFlankerAssigned = true;
+				g_eBotRole[iFlanker] = ROLE_CT_FLANKER;
+				if (g_bHasTacticPt[view_as<int>(TP_CT_FLANK)] && fMaxDist > 1400.0)
+				{
+					g_iBotTacticStage[iFlanker] = 1;
+					g_bBotHasStage2[iFlanker] = true;
+					Array_Copy(g_fTacticPts[view_as<int>(TP_CT_FLANK)], g_fBotStage1Goal[iFlanker], 3);
+					Array_Copy(fC4Pos, g_fBotStage2Goal[iFlanker], 3);
+					g_eBotStage1Route[iFlanker] = SAFEST_ROUTE;
+					g_eBotStage2Route[iFlanker] = SAFEST_ROUTE;
+					g_fTacticLastDist[iFlanker] = 0.0;
+					g_iTacticStall[iFlanker] = 0;
+				}
+			}
+		}
+
 		for (int i = 1; i <= MaxClients; i++)
 		{
 			if (!IsValidClient(i) || !IsFakeClient(i) || !IsPlayerAlive(i) || GetClientTeam(i) != CS_TEAM_CT)
 				continue;
 
-			if (!bLastManStanding && (g_bDontSwitch[i] || GetEntData(i, g_iBotNearbyEnemiesOffset) != 0))
+			if (!bLastManStanding && (IsDontSwitchActive(i) || GetEntData(i, g_iBotNearbyEnemiesOffset) != 0))
 				continue;
+
+			// 绕后 CT 由阶段逻辑或 SAFEST_ROUTE 走远端，不被正面 FASTEST_ROUTE 强拉
+			if (g_eBotRole[i] == ROLE_CT_FLANKER && !bLastManStanding)
+			{
+				if (g_iBotTacticStage[i] == 0)
+					SmartBotMoveTo(i, fC4Pos, SAFEST_ROUTE, 1.5);
+				continue;
+			}
 
 			float fDistanceToBomb = GetVectorDistance(g_fBotOrigin[i], fC4Pos);
 
@@ -588,7 +828,8 @@ public Action Timer_MoveToBomb(Handle hTimer, any data)
 
 			if (bShouldMoveToBomb)
 			{
-				SwitchWeapon(i, GetPlayerWeaponSlot(i, CS_SLOT_KNIFE));
+				if (eItems_GetWeaponSlotByWeapon(g_iActiveWeapon[i]) != CS_SLOT_KNIFE)
+					SwitchWeapon(i, GetPlayerWeaponSlot(i, CS_SLOT_KNIFE));
 				SmartBotMoveTo(i, fC4Pos, FASTEST_ROUTE, 1.2);
 			}
 		}
@@ -777,10 +1018,13 @@ void CollectCheapDroppers(ArrayList aTeamBots, int iTeam)
 
 public void OnMapEnd()
 {
-	if (g_iPlayerResourceEntity != -1 && IsValidEntity(g_iPlayerResourceEntity))
-		SDKUnhook(g_iPlayerResourceEntity, SDKHook_ThinkPost, OnThinkPost);
-
+	// 不在这里 SDKUnhook。SourceHook 的移除是"立即 free 钩子条目 + 只按指针相等清
+	// CHookContext+0x10/+0x0C、但不同步 m_State"，在可能处于回调栈内的时机解钩会让
+	// 在途调用读到已释放的节点。SDKHooks 扩展会在实体销毁时自动清理该实体的钩子表，
+	// 这里只重置缓存的实体句柄与定时器句柄。
 	g_iPlayerResourceEntity = -1;
+	for (int i = 1; i <= MaxClients; i++)
+		g_hDontForceThrowTimer[i] = null;
 }
 
 public void OnClientPostAdminCheck(int iClient)
@@ -873,8 +1117,36 @@ public void OnRoundStart(Event eEvent, const char[] szName, bool bDontBroadcast)
 {
 	g_bFreezetimeEnd = false;
 	g_bBombPlanted = false;
+	g_bRoundEndResetDone = false;
+	g_bFirstBloodFired = false;
+	g_bCTFlankerAssigned = false;
 	g_fRoundStart = GetGameTime();
 	g_bHalftimeSwitch = false;
+
+	// 新回合：清掉上一回合的派兵指派与重申定时器（标记只在当前回合有效）
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		g_iHeadPosTick[i] = -1;
+		g_iSquadTarget[i] = 0;
+		g_eBotRole[i] = ROLE_NONE;
+		g_iBotTacticStage[i] = 0;
+		g_bBotHasStage2[i] = false;
+		g_fTacticLastDist[i] = 0.0;
+		g_iTacticStall[i] = 0;
+		g_fStrafeEndTime[i] = 0.0;
+		g_fLastRetreatHurt[i] = 0.0;
+		g_fDontSwitchUntil[i] = 0.0;
+		if (g_hDontForceThrowTimer[i] != null)
+		{
+			KillTimer(g_hDontForceThrowTimer[i]);
+			g_hDontForceThrowTimer[i] = null;
+		}
+		if (g_hSquadTimer[i] != null)
+		{
+			KillTimer(g_hSquadTimer[i]);
+			g_hSquadTimer[i] = null;
+		}
+	}
 
 	bool bIsScenario = g_bIsBombScenario || g_bIsHostageScenario;
 	int iTeam = g_bIsBombScenario ? CS_TEAM_CT : CS_TEAM_T;
@@ -886,12 +1158,15 @@ public void OnRoundStart(Event eEvent, const char[] szName, bool bDontBroadcast)
 			continue;
 
 		g_bUncrouch[i] = IsItMyChance(50.0);
-		g_bDontSwitch[i] = false;
 		g_bDropWeapon[i] = false;
 		g_bHasGottenDrop[i] = false;
 		g_bCheapDrop[i] = false;
 		g_bThrowGrenade[i] = false;
 		g_bNadeResolved[i] = false;
+
+		g_bBoughtGear[i] = false;
+		g_bBoughtNade[i] = false;
+		g_bBoughtPistol[i] = false;
 
 		g_iTarget[i] = -1;
 		g_iPrevTarget[i] = -1;
@@ -902,7 +1177,16 @@ public void OnRoundStart(Event eEvent, const char[] szName, bool bDontBroadcast)
 		g_fThrowNadeTimestamp[i] = 0.0;
 		g_fCrouchTimestamp[i] = 0.0;
 
-		if (bIsScenario)
+		// 每回合随机分配交火身法风格：0=蹲射(45%) 1=站姿急停点射(30%) 2=横移拉枪(25%)
+		int iStyleRoll = Math_GetRandomInt(1, 100);
+		if (iStyleRoll <= 45)
+			g_iCombatStyle[i] = 0;
+		else if (iStyleRoll <= 75)
+			g_iCombatStyle[i] = 1;
+		else
+			g_iCombatStyle[i] = 2;
+
+		if (bIsScenario && !g_cvEnableTactics.BoolValue)
 		{
 			int iClientTeam = GetClientTeam(i);
 
@@ -916,7 +1200,10 @@ public void OnRoundStart(Event eEvent, const char[] szName, bool bDontBroadcast)
 	g_iAvgMoneyT = GetTeamAverageMoney(CS_TEAM_T);
 	g_iAvgMoneyCT = GetTeamAverageMoney(CS_TEAM_CT);
 
-	if (g_bIsCompetitive)
+	if (g_cvEnableTactics.BoolValue && g_bIsBombScenario)
+		PlanRoundTactics();
+
+	if (g_bIsCompetitive && g_cvEnableTimers.BoolValue)
 		CreateTimer(0.5, Timer_DropWeapons, _, TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
 }
 
@@ -1028,6 +1315,61 @@ public void OnBombBeginPlant(Event eEvent, const char[] szName, bool bDontBroadc
 public void OnPlayerDeath(Event eEvent, const char[] szName, bool bDontBroadcast)
 {
 	UpdateAliveTeamCounts();
+
+	if (!g_cvEnableTactics.BoolValue || !g_bFreezetimeEnd || g_bBombPlanted)
+		return;
+
+	int iVictim = GetClientOfUserId(eEvent.GetInt("userid"));
+	if (!IsValidClient(iVictim))
+		return;
+
+	// 释放死亡 Bot 的战术状态
+	g_iBotTacticStage[iVictim] = 0;
+
+	// 首杀联动提速：若 T 在控图/假打阶段拿到 CT 首杀（开局 >8s），提前转入执行进点
+	if (!g_bFirstBloodFired)
+	{
+		g_bFirstBloodFired = true;
+		if (GetClientTeam(iVictim) == CS_TEAM_CT && !g_bTExecuteTriggered && (GetGameTime() - g_fFreezeTimeEnd) > 8.0)
+			g_bTExecuteTriggered = true;
+	}
+}
+
+public void OnPlayerHurt(Event eEvent, const char[] szName, bool bDontBroadcast)
+{
+	if (!g_cvEnableTactics.BoolValue || !g_bFreezetimeEnd)
+		return;
+
+	int iVictim = GetClientOfUserId(eEvent.GetInt("userid"));
+	int iAttacker = GetClientOfUserId(eEvent.GetInt("attacker"));
+	if (!IsValidClient(iVictim) || !IsFakeClient(iVictim) || !IsPlayerAlive(iVictim) || !g_bIsProBot[iVictim])
+		return;
+	if (!IsValidClient(iAttacker) || GetClientTeam(iAttacker) == GetClientTeam(iVictim))
+		return;
+
+	int iHealth = eEvent.GetInt("health");
+	if (iHealth <= 0 || iHealth > 65)
+		return;
+
+	TaskType eTask = GetTask(iVictim);
+	if (eTask == PLANT_BOMB || eTask == DEFUSE_BOMB || eTask == ESCAPE_FROM_BOMB || eTask == ESCAPE_FROM_FLAMES)
+		return;
+
+	if (g_eTPlaybook == TPLAY_RUSH_A || g_eTPlaybook == TPLAY_RUSH_B)
+	{
+		if (GetClientTeam(iVictim) == CS_TEAM_T)
+			return;
+	}
+
+	float fNow = GetGameTime();
+	if (fNow - g_fLastRetreatHurt[iVictim] < 6.0)
+		return;
+
+	if (IsItMyChance(35.0))
+	{
+		g_fLastRetreatHurt[iVictim] = fNow;
+		BotTryToRetreat(iVictim, 350.0, 1.4);
+	}
 }
 
 void UpdateAliveTeamCounts()
@@ -1092,8 +1434,18 @@ public void OnThinkPost(int iEnt)
 		return;
 	fLastThinkUpdate = fNow;
 
-	SetEntDataArray(iEnt, g_iProfileRankOffset, g_iProfileRank, MAXPLAYERS + 1);
-	SetEntDataArray(iEnt, g_iPlayerColorOffset, g_iPlayerColor, MAXPLAYERS + 1);
+	// 安全性: SetEntDataArray 不做边界检查, 固定写 65 个 int 会覆盖实体之后的字段
+	int iRankCount = GetEntPropArraySize(iEnt, Prop_Send, "m_nPersonaDataPublicLevel");
+	if (iRankCount > MAXPLAYERS + 1)
+		iRankCount = MAXPLAYERS + 1;
+	for (int i = 0; i < iRankCount; i++)
+		SetEntProp(iEnt, Prop_Send, "m_nPersonaDataPublicLevel", g_iProfileRank[i], _, i);
+
+	int iColorCount = GetEntPropArraySize(iEnt, Prop_Send, "m_iCompTeammateColor");
+	if (iColorCount > MAXPLAYERS + 1)
+		iColorCount = MAXPLAYERS + 1;
+	for (int i = 0; i < iColorCount; i++)
+		SetEntProp(iEnt, Prop_Send, "m_iCompTeammateColor", g_iPlayerColor[i], _, i);
 
 	Address pEntAddr = GetEntityAddress(iEnt);
 	for (int i = 1; i <= MaxClients; i++)
@@ -1208,16 +1560,14 @@ public MRESReturn BotCOSandSIN(DHookReturn hReturn)
 
 public MRESReturn CCSBot_GetPartPosition(DHookReturn hReturn, DHookParam hParams)
 {
-	int iPlayer = hParams.Get(1);
 	int iPart = hParams.Get(2);
-
-	int iBone = LookupBone(iPlayer, "head_0");
-	if (iBone < 0 || iPart != 2)
+	if (iPart != 2)
 		return MRES_Ignored;
 
-	float fHeadPos[3], fUnused[3];
-	GetBonePosition(iPlayer, iBone, fHeadPos, fUnused);
-	fHeadPos[2] += 4.0;
+	int iPlayer = hParams.Get(1);
+	float fHeadPos[3];
+	if (!GetCachedHeadPos(iPlayer, fHeadPos))
+		return MRES_Ignored;
 
 	hReturn.SetVector(fHeadPos);
 	return MRES_Override;
@@ -1265,8 +1615,7 @@ public MRESReturn CCSBot_SetLookAt(int iClient, DHookParam hParams)
 		return MRES_Supercede;
 	else if (strcmp(szDesc, "Breakable") == 0 || strcmp(szDesc, "Plant bomb on floor") == 0)
 	{
-		g_bDontSwitch[iClient] = true;
-		CreateTimer(5.0, Timer_EnableSwitch, GetClientUserId(iClient));
+		SetDontSwitch(iClient, 5.0);
 		return MRES_Ignored;
 	}
 	else if (strcmp(szDesc, "Last Enemy Position") == 0)
@@ -1322,8 +1671,7 @@ public MRESReturn CCSBot_SetLookAt(int iClient, DHookParam hParams)
 		if (eItems_GetWeaponSlotByWeapon(g_iActiveWeapon[iClient]) == CS_SLOT_KNIFE && GetTask(iClient) != ESCAPE_FROM_BOMB && GetTask(iClient) != ESCAPE_FROM_FLAMES)
 			BotEquipBestWeapon(iClient, true);
 
-		g_bDontSwitch[iClient] = true;
-		CreateTimer(5.0, Timer_EnableSwitch, GetClientUserId(iClient));
+		SetDontSwitch(iClient, 5.0);
 
 		fNoisePos[2] += 25.0;
 		DHookSetParamVector(hParams, 2, fNoisePos);
@@ -1409,24 +1757,34 @@ public Action OnPlayerRunCmd(int iClient, int &iButtons, int &iImpulse, float fV
 	fPlayerVelocity[2] = 0.0;
 	float fSpeed = GetVectorLength(fPlayerVelocity);
 
-	if ((g_iAliveCountT == 0 || g_iAliveCountCT == 0) && !g_bDontSwitch[iClient])
+	if ((g_iAliveCountT == 0 || g_iAliveCountCT == 0) && !IsDontSwitchActive(iClient))
 	{
-		SwitchWeapon(iClient, GetPlayerWeaponSlot(iClient, CS_SLOT_KNIFE));
+		if (eItems_GetWeaponSlotByDefIndex(iDefIndex) != CS_SLOT_KNIFE)
+			SwitchWeapon(iClient, GetPlayerWeaponSlot(iClient, CS_SLOT_KNIFE));
 		
 		if (BotMimic_IsPlayerMimicing(iClient))
-            BotMimic_StopPlayerMimic(iClient);
+			BotMimic_StopPlayerMimic(iClient);
 			
-		ResetNadeTimestamps();
+		if (!g_bRoundEndResetDone)
+		{
+			ResetNadeTimestamps();
+			g_bRoundEndResetDone = true;
+		}
 		g_iDoingSmokeNum[iClient] = -1;
 	}
 
 	if (g_iDoingSmokeNum[iClient] == -1 && fNow >= g_fNadeLineupCooldown[iClient])
 	{
-		g_iDoingSmokeNum[iClient] = GetNearestGrenade(iClient);
-		g_fNadeLineupCooldown[iClient] = fNow + 1.0;
+		if (IsItMyChance(g_cvNadeLineupChance.FloatValue))
+			g_iDoingSmokeNum[iClient] = GetNearestGrenade(iClient);
+		g_fNadeLineupCooldown[iClient] = fNow + (g_iDoingSmokeNum[iClient] != -1 ? 1.0 : 1.5);
 	}
 
-	if (GetDisposition(iClient) == SELF_DEFENSE)
+	bool bIsStealthStage = g_cvEnableTactics.BoolValue
+		&& g_iBotTacticStage[iClient] == 1
+		&& (g_eBotRole[iClient] == ROLE_LURKER || g_eBotRole[iClient] == ROLE_FAKE_WAIT);
+
+	if (!bIsStealthStage && GetDisposition(iClient) == SELF_DEFENSE)
 		SetDisposition(iClient, ENGAGE_AND_INVESTIGATE);
 
 	if (g_iDoingSmokeNum[iClient] != -1 && !BotMimic_IsPlayerMimicing(iClient))
@@ -1475,26 +1833,36 @@ public Action OnPlayerRunCmd(int iClient, int &iButtons, int &iImpulse, float fV
 
 	if (g_bThrowGrenade[iClient] && eItems_GetWeaponSlotByDefIndex(iDefIndex) == CS_SLOT_GRENADE)
 	{
-		if (!g_bNadeResolved[iClient] && fSpeed < 5.0)
+		// CPU 优化：已在 ProcessGrenadeThrow 算好，仅当 Bot 位移超过 24 码时才重算
+		if (!g_bNadeResolved[iClient] && fSpeed < 5.0 && GetVectorDistance(g_fBotOrigin[iClient], g_fNadeSolvedOrigin[iClient], true) > 576.0)
 		{
 			float fLookAt[3];
 			if (SolveGrenadeToss(iClient, g_fNadeSolveTarget[iClient], fLookAt, g_iNadeSolveDefIndex[iClient]))
 				Array_Copy(fLookAt, g_fNadeTarget[iClient], 3);
-
-			g_bNadeResolved[iClient] = true;
 		}
+		g_bNadeResolved[iClient] = true;
 
 		BotThrowGrenade(iClient, g_fNadeTarget[iClient]);
 		g_fThrowNadeTimestamp[iClient] = fNow;
 		g_bThrowGrenade[iClient] = false; // 关键修复：投掷指令只下发一次，切勿每帧(128Hz)狂轰滥炸重置导致Bot卡死捏雷！
 	}
 
+	bool bIsHiding = BotIsHiding(iClient);
+
+	if (bIsStealthStage && (fNow - g_fFreezeTimeEnd) > 6.0 && !GetEntData(iClient, g_iEnemyVisibleOffset))
+	{
+		iButtons |= IN_SPEED;
+	}
+
 	if (IsSafe(iClient))
 	{
-		iButtons &= ~IN_SPEED;
-		// 严防在准备下包/正在下包/拆包期间被切刀强制打断！
-		if(g_bIsProBot[iClient] && !g_bDontSwitch[iClient] && !BotIsHiding(iClient) && GetTask(iClient) != PLANT_BOMB && GetTask(iClient) != DEFUSE_BOMB && iDefIndex != 49)
-			SwitchWeapon(iClient, GetPlayerWeaponSlot(iClient, CS_SLOT_KNIFE));
+		if (!bIsStealthStage)
+		{
+			iButtons &= ~IN_SPEED;
+			// 严防在准备下包/正在下包/拆包期间被切刀强制打断！
+			if (g_bIsProBot[iClient] && !IsDontSwitchActive(iClient) && eItems_GetWeaponSlotByDefIndex(iDefIndex) != CS_SLOT_KNIFE && !bIsHiding && GetTask(iClient) != PLANT_BOMB && GetTask(iClient) != DEFUSE_BOMB && iDefIndex != 49)
+				SwitchWeapon(iClient, GetPlayerWeaponSlot(iClient, CS_SLOT_KNIFE));
+		}
 	}
 
 	if (g_bIsProBot[iClient] && !g_bBombPlanted && GetTask(iClient) != COLLECT_HOSTAGES && GetTask(iClient) != RESCUE_HOSTAGES && GetTask(iClient) != GUARD_LOOSE_BOMB && GetTask(iClient) != PLANT_BOMB && GetTask(iClient) != ESCAPE_FROM_FLAMES)
@@ -1511,7 +1879,7 @@ public Action OnPlayerRunCmd(int iClient, int &iButtons, int &iImpulse, float fV
 	}
 
 	if (g_bIsProBot[iClient] && GetDisposition(iClient) != IGNORE_ENEMIES)
-		ProcessCombat(iClient, iButtons, fVel, fAngles, iDefIndex, fSpeed, fNow);
+		ProcessCombat(iClient, iButtons, fVel, fAngles, iDefIndex, fSpeed, fNow, bIsHiding);
 
 	if (g_bIsProBot[iClient] && CanThrowNade(iClient) && !g_bThrowGrenade[iClient] && !BotMimic_IsPlayerMimicing(iClient) && GetEntityMoveType(iClient) != MOVETYPE_LADDER && GetTask(iClient) != ESCAPE_FROM_BOMB && GetTask(iClient) != ESCAPE_FROM_FLAMES)
 	{
@@ -1561,14 +1929,13 @@ void ProcessWeaponPickup(int iClient)
 	TryPickupWeapon(iClient, "weapon_hkp2000", iSkipUSP, sizeof(iSkipUSP), CS_SLOT_SECONDARY, fClientEyes, g_fBotOrigin[iClient]);
 }
 
-void ProcessCombat(int iClient, int &iButtons, float fVel[3], float fAngles[3], int iDefIndex, float fSpeed, float fNow)
+void ProcessCombat(int iClient, int &iButtons, float fVel[3], float fAngles[3], int iDefIndex, float fSpeed, float fNow, bool bIsHiding)
 {
 	g_iTarget[iClient] = BotGetEnemy(iClient);
 
 	float fTargetDistance;
 	int iZoomLevel;
 	bool bIsEnemyVisible = !!GetEntData(iClient, g_iEnemyVisibleOffset);
-	bool bIsHiding = BotIsHiding(iClient);
 	bool bIsDucking = !!(GetEntityFlags(iClient) & FL_DUCKING);
 	bool bIsReloading = IsPlayerReloading(iClient);
 	bool bResumeZoom = !!GetEntProp(iClient, Prop_Send, "m_bResumeZoom");
@@ -1607,7 +1974,14 @@ void ProcessCombat(int iClient, int &iButtons, float fVel[3], float fAngles[3], 
 	if (bIsEnemyVisible && GetEntityMoveType(iClient) != MOVETYPE_LADDER)
 	{
 		if (g_iPrevTarget[iClient] == -1)
+		{
 			g_fCrouchTimestamp[iClient] = fNow + Math_GetRandomFloat(0.23, 0.25);
+			if (g_cvEnableTactics.BoolValue && g_iCombatStyle[iClient] == 2)
+			{
+				g_fStrafeEndTime[iClient] = fNow + Math_GetRandomFloat(0.18, 0.28);
+				g_iStrafeDir[iClient] = (Math_GetRandomInt(0, 1) == 0) ? -1 : 1;
+			}
+		}
 		fTargetDistance = GetVectorDistance(g_fBotOrigin[iClient], g_fTargetPos[iClient]);
 
 		float fClientEyes[3], fClientAngles[3], fAimPunchAngle[3], fToAimSpot[3], fAimDir[3];
@@ -1629,18 +2003,28 @@ void ProcessCombat(int iClient, int &iButtons, float fVel[3], float fAngles[3], 
 		if (IsRifleOrHeavy(iDefIndex) || IsSprayWeapon(iDefIndex))
 		{
 			bool bIsSpray = IsSprayWeapon(iDefIndex);
+			bool bStrafePeek = (g_cvEnableTactics.BoolValue && g_iCombatStyle[iClient] == 2 && fNow < g_fStrafeEndTime[iClient] && fTargetDistance > 250.0 && fTargetDistance < 1800.0 && !bIsDucking);
 
-			if (fOnTarget > fAimTolerance && !bIsDucking && fTargetDistance < 2000.0 && !bIsSpray)
-				AutoStop(iClient, fVel, fAngles);
-			else if (fTargetDistance > 2000.0 && GetEntDataFloat(iClient, g_iFireWeaponOffset) == fNow)
-				AutoStop(iClient, fVel, fAngles);
-			if (fOnTarget > fAimTolerance && fTargetDistance < 2000.0)
+			if (bStrafePeek)
 			{
+				fVel[0] = 0.0;
+				fVel[1] = 250.0 * float(g_iStrafeDir[iClient]);
 				iButtons &= ~IN_ATTACK;
-				if (!bIsReloading && (fSpeed < 50.0 || bIsDucking || bIsSpray))
+			}
+			else
+			{
+				if (fOnTarget > fAimTolerance && !bIsDucking && fTargetDistance < 2000.0 && !bIsSpray)
+					AutoStop(iClient, fVel, fAngles);
+				else if (fTargetDistance > 2000.0 && GetEntDataFloat(iClient, g_iFireWeaponOffset) == fNow)
+					AutoStop(iClient, fVel, fAngles);
+				if (fOnTarget > fAimTolerance && fTargetDistance < 2000.0)
 				{
-					iButtons |= IN_ATTACK;
-					SetEntDataFloat(iClient, g_iFireWeaponOffset, fNow);
+					iButtons &= ~IN_ATTACK;
+					if (!bIsReloading && (fSpeed < 50.0 || bIsDucking || bIsSpray))
+					{
+						iButtons |= IN_ATTACK;
+						SetEntDataFloat(iClient, g_iFireWeaponOffset, fNow);
+					}
 				}
 			}
 		}
@@ -1658,12 +2042,15 @@ void ProcessCombat(int iClient, int &iButtons, float fVel[3], float fAngles[3], 
 			}
 		}
 
-		float fClientLoc[3];
-		Array_Copy(g_fBotOrigin[iClient], fClientLoc, 3);
-		fClientLoc[2] += HalfHumanHeight;
-		// CPU 优化：把射线检测 IsPointVisible 放到最后，廉价条件不满足时不做 Trace
-		if (fNow >= g_fCrouchTimestamp[iClient] && IsRifleOrHeavy(iDefIndex) && fOnTarget > fAimTolerance && fTargetDistance < 2000.0 && !GetEntProp(g_iActiveWeapon[iClient], Prop_Data, "m_bInReload") && IsPointVisible(fClientLoc, g_fTargetPos[iClient]))
-			iButtons |= IN_DUCK;
+		// CPU 优化：已蹲下或风格为站姿点射时跳过射线检测，把 IsPointVisible 放到最后
+		if (!bIsDucking && (!g_cvEnableTactics.BoolValue || g_iCombatStyle[iClient] == 0) && fNow >= g_fCrouchTimestamp[iClient] && IsRifleOrHeavy(iDefIndex) && fOnTarget > fAimTolerance && fTargetDistance < 2000.0 && !GetEntProp(g_iActiveWeapon[iClient], Prop_Data, "m_bInReload"))
+		{
+			float fClientLoc[3];
+			Array_Copy(g_fBotOrigin[iClient], fClientLoc, 3);
+			fClientLoc[2] += HalfHumanHeight;
+			if (IsPointVisible(fClientLoc, g_fTargetPos[iClient]))
+				iButtons |= IN_DUCK;
+		}
 
 		g_iPrevTarget[iClient] = g_iTarget[iClient];
 	}
@@ -1686,12 +2073,9 @@ public void OnPlayerSpawn(Event eEvent, const char[] szName, bool bDontBroadcast
 
     if (g_bIsProBot[iClient])
     {
-        Address pLocalProfile = view_as<Address>(GetEntData(iClient, g_iBotProfileOffset));
-        //All these offsets are inside BotProfileManager::Init which has strings for every botprofile parameter
-        StoreToAddress(pLocalProfile + view_as<Address>(104), view_as<int>(g_fLookAngleMaxAccel[iClient]), NumberType_Int32);
-        StoreToAddress(pLocalProfile + view_as<Address>(116), view_as<int>(g_fLookAngleMaxAccel[iClient]), NumberType_Int32);
-        StoreToAddress(pLocalProfile + view_as<Address>(84), view_as<int>(g_fReactionTime[iClient]), NumberType_Int32);
-        StoreToAddress(pLocalProfile + view_as<Address>(4), view_as<int>(g_fAggression[iClient]), NumberType_Int32);
+        // 安全性: spawn 瞬间 CCSBot 的 profile 可能还没就绪, 失效时延迟重试而不是直接丢弃
+        if (!ApplyBotProfile(iClient))
+            CreateTimer(0.75, Timer_RetryBotProfile, GetClientUserId(iClient), TIMER_FLAG_NO_MAPCHANGE);
     }
 
     if (g_bUseUSP[iClient] && GetClientTeam(iClient) == CS_TEAM_CT)
@@ -1702,6 +2086,35 @@ public void OnPlayerSpawn(Event eEvent, const char[] szName, bool bDontBroadcast
         if (strcmp(szWeapon, "weapon_hkp2000") == 0)
             ReplaceWeapon(iClient, CS_SLOT_SECONDARY, "weapon_usp_silencer");
     }
+}
+
+// 把自定义 bot 参数写进 CCSBot 的 local profile; 指针无效时返回 false, 由调用方延迟重试
+stock bool ApplyBotProfile(int iClient)
+{
+    if (g_iBotProfileOffset <= 0)
+        return false;
+
+    int iProfileAddr = GetEntData(iClient, g_iBotProfileOffset);
+    if (iProfileAddr < 0x10000)
+        return false;
+
+    Address pLocalProfile = view_as<Address>(iProfileAddr);
+    //All these offsets are inside BotProfileManager::Init which has strings for every botprofile parameter
+    StoreToAddress(pLocalProfile + view_as<Address>(104), view_as<int>(g_fLookAngleMaxAccel[iClient]), NumberType_Int32);
+    StoreToAddress(pLocalProfile + view_as<Address>(116), view_as<int>(g_fLookAngleMaxAccel[iClient]), NumberType_Int32);
+    StoreToAddress(pLocalProfile + view_as<Address>(84), view_as<int>(g_fReactionTime[iClient]), NumberType_Int32);
+    StoreToAddress(pLocalProfile + view_as<Address>(4), view_as<int>(g_fAggression[iClient]), NumberType_Int32);
+    return true;
+}
+
+public Action Timer_RetryBotProfile(Handle hTimer, any iUserId)
+{
+    int iClient = GetClientOfUserId(iUserId);
+    if (iClient < 1 || iClient > MaxClients || !IsClientInGame(iClient) || !IsFakeClient(iClient) || !g_bIsProBot[iClient])
+        return Plugin_Stop;
+
+    ApplyBotProfile(iClient);   // 只补一次, 还失败就放弃, 避免无限重试
+    return Plugin_Stop;
 }
 
 public void BotMimic_OnPlayerStopsMimicing(int iClient, char[] szName, char[] szCategory, char[] szPath)
@@ -1721,7 +2134,17 @@ public void OnClientDisconnect(int iClient)
 	g_bUseCZ75[iClient] = false;
 	g_bUseUSP[iClient] = false;
 	g_bUseM4A1S[iClient] = false;
-	g_bDontSwitch[iClient] = false;
+	g_fDontSwitchUntil[iClient] = 0.0;
+	if (g_hDontForceThrowTimer[iClient] != null)
+	{
+		KillTimer(g_hDontForceThrowTimer[iClient]);
+		g_hDontForceThrowTimer[iClient] = null;
+	}
+	g_eBotRole[iClient] = ROLE_NONE;
+	g_iBotTacticStage[iClient] = 0;
+	g_bBotHasStage2[iClient] = false;
+	g_fStrafeEndTime[iClient] = 0.0;
+	g_fLastRetreatHurt[iClient] = 0.0;
 	g_bDropWeapon[iClient] = false;
 	g_bHasGottenDrop[iClient] = false;
 	g_bCheapDrop[iClient] = false;
@@ -1733,6 +2156,7 @@ public void OnClientDisconnect(int iClient)
 	g_fNadeArrivedTimestamp[iClient] = 0.0;
 	g_fNextNadeSolve[iClient] = 0.0;
 	g_iBoneCacheModel[iClient] = -1;
+	g_iHeadPosTick[iClient] = -1;
 	g_iActiveWeapon[iClient] = -1;
 	g_fLookAngleMaxAccel[iClient] = 0.0;
 	g_fReactionTime[iClient] = 0.0;
@@ -1957,6 +2381,12 @@ public void LoadSDK()
 
 public void LoadDetours()
 {
+	if (!g_cvEnableDetours.BoolValue)
+	{
+		PrintToServer("[bot_stuff] bs_detours=0，跳过全部 DHook detour（bot 感知/瞄准退回原版）");
+		return;
+	}
+
 	GameData hConf = new GameData("botstuff.games");
 	if (hConf == null)
 	{
@@ -1972,6 +2402,8 @@ public void LoadDetours()
 	SetupDetour(hConf, "CCSBot::OnAudibleEvent", Hook_Pre, CCSBot_OnAudibleEvent);
 
 	delete hConf;
+
+	PrintToServer("[bot_stuff] bs_detours=1，已安装 6 个 DHook detour");
 }
 
 public int LookupBone(int iEntity, const char[] szName)
@@ -1997,6 +2429,38 @@ int GetCachedBone(int iEntity, int iSlot, const char[] szName)
 		g_iBoneCache[iEntity][iSlot] = LookupBone(iEntity, szName);
 
 	return g_iBoneCache[iEntity][iSlot];
+}
+
+bool GetCachedHeadPos(int iPlayer, float fOut[3])
+{
+	if (iPlayer < 1 || iPlayer > MaxClients)
+	{
+		int iBone = LookupBone(iPlayer, "head_0");
+		if (iBone < 0)
+			return false;
+		float fUnused[3];
+		GetBonePosition(iPlayer, iBone, fOut, fUnused);
+		fOut[2] += 4.0;
+		return true;
+	}
+
+	int iTick = GetGameTickCount();
+	if (g_iHeadPosTick[iPlayer] == iTick)
+	{
+		Array_Copy(g_fCachedHeadPos[iPlayer], fOut, 3);
+		return true;
+	}
+
+	int iBone = GetCachedBone(iPlayer, 0, "head_0");
+	if (iBone < 0)
+		return false;
+
+	float fUnused[3];
+	GetBonePosition(iPlayer, iBone, g_fCachedHeadPos[iPlayer], fUnused);
+	g_fCachedHeadPos[iPlayer][2] += 4.0;
+	g_iHeadPosTick[iPlayer] = iTick;
+	Array_Copy(g_fCachedHeadPos[iPlayer], fOut, 3);
+	return true;
 }
 
 public void GetBonePosition(int iEntity, int iBone, float fOrigin[3], float fAngles[3])
@@ -2242,7 +2706,9 @@ public int GetNearestGrenade(int iClient)
 		return -1;
 
 	int iClosestNade = -1;
-	float fOrigin[3], fDist, fClosestDist = -1.0;
+	int iTeam = GetClientTeam(iClient);
+	float fNow = GetGameTime();
+	float fOrigin[3], fDistSq, fClosestDistSq = 62500.0; // 250^2
 
 	GetClientAbsOrigin(iClient, fOrigin);
 
@@ -2251,25 +2717,23 @@ public int GetNearestGrenade(int iClient)
 		NadeLineup sNade;
 		g_aNades.GetArray(i, sNade);
 
-		if ((GetGameTime() - sNade.fTimestamp) < 25.0)
+		if (iTeam != sNade.iTeam)
 			continue;
 
-		if (GetClientTeam(iClient) != sNade.iTeam)
+		if ((fNow - sNade.fTimestamp) < 25.0)
 			continue;
 
+		fDistSq = GetVectorDistance(fOrigin, sNade.fPos, true);
+		if (fDistSq > fClosestDistSq)
+			continue;
+
+		// 跨插件查询 eItems 放到所有廉价过滤之后
 		int iEntity = eItems_FindWeaponByDefIndex(iClient, sNade.iDefIndex);
 		if (!IsValidEntity(iEntity))
 			continue;
 
-		fDist = GetVectorDistance(fOrigin, sNade.fPos);
-		if (fDist > 250.0)
-			continue;
-
-		if (fDist < fClosestDist || fClosestDist == -1.0)
-		{
-			iClosestNade = i;
-			fClosestDist = fDist;
-		}
+		iClosestNade = i;
+		fClosestDistSq = fDistSq;
 	}
 
 	return iClosestNade;
@@ -2394,14 +2858,16 @@ public void FinishQuickSwitch(int iUserId)
 		SwitchWeapon(iClient, iWeapon);
 }
 
-public Action Timer_EnableSwitch(Handle hTimer, any iUserId)
+bool IsDontSwitchActive(int iClient)
 {
-	int iClient = GetClientOfUserId(iUserId);
-	
-	if (IsValidClient(iClient))
-		g_bDontSwitch[iClient] = false;
-	
-	return Plugin_Stop;
+	return GetGameTime() < g_fDontSwitchUntil[iClient];
+}
+
+void SetDontSwitch(int iClient, float fDuration)
+{
+	float fUntil = GetGameTime() + fDuration;
+	if (fUntil > g_fDontSwitchUntil[iClient])
+		g_fDontSwitchUntil[iClient] = fUntil;
 }
 
 public Action Timer_DontForceThrow(Handle hTimer, any iUserId)
@@ -2410,6 +2876,8 @@ public Action Timer_DontForceThrow(Handle hTimer, any iUserId)
 	
 	if (IsValidClient(iClient))
 	{
+		if (g_hDontForceThrowTimer[iClient] == hTimer)
+			g_hDontForceThrowTimer[iClient] = null;
 		g_bThrowGrenade[iClient] = false;
 		BotEquipBestWeapon(iClient, true);
 	}
@@ -2419,13 +2887,18 @@ public Action Timer_DontForceThrow(Handle hTimer, any iUserId)
 
 public void DelayThrow(int iUserId)
 {
-    int iClient = GetClientOfUserId(iUserId);
-    
-    if (IsValidClient(iClient))
-    {
-        g_bThrowGrenade[iClient] = true;
-        CreateTimer(3.0, Timer_DontForceThrow, iUserId);
-    }
+	int iClient = GetClientOfUserId(iUserId);
+	
+	if (IsValidClient(iClient))
+	{
+		g_bThrowGrenade[iClient] = true;
+		if (g_hDontForceThrowTimer[iClient] != null)
+		{
+			KillTimer(g_hDontForceThrowTimer[iClient]);
+			g_hDontForceThrowTimer[iClient] = null;
+		}
+		g_hDontForceThrowTimer[iClient] = CreateTimer(3.0, Timer_DontForceThrow, iUserId, TIMER_FLAG_NO_MAPCHANGE);
+	}
 }
 
 public void SelectBestTargetPos(int iClient, float fTargetPos[3])
@@ -2433,17 +2906,16 @@ public void SelectBestTargetPos(int iClient, float fTargetPos[3])
 	if (!IsValidClient(g_iTarget[iClient]) || !IsPlayerAlive(g_iTarget[iClient]))
 		return;
 
-	int iHeadBone = GetCachedBone(g_iTarget[iClient], 0, "head_0");
+	float fHead[3], fBody[3], fBad[3];
+	if (!GetCachedHeadPos(g_iTarget[iClient], fHead))
+		return;
+
 	int iSpineBone = GetCachedBone(g_iTarget[iClient], 1, "spine_3");
-	if (iHeadBone < 0 || iSpineBone < 0)
+	if (iSpineBone < 0)
 		return;
 
 	bool bShootSpine;
-	float fHead[3], fBody[3], fBad[3];
-	GetBonePosition(g_iTarget[iClient], iHeadBone, fHead, fBad);
 	GetBonePosition(g_iTarget[iClient], iSpineBone, fBody, fBad);
-
-	fHead[2] += 4.0;
 
 	bool bHeadVisible = BotIsVisible(iClient, fHead, false, -1);
 	bool bBodyVisible = bHeadVisible && BotIsVisible(iClient, fBody, false, -1);
@@ -2600,6 +3072,7 @@ stock bool ProcessGrenadeThrow(int iClient, float fTarget[3], int iGrenadeEnt = 
 
 	Array_Copy(fLookAt, g_fNadeTarget[iClient], 3);
 	Array_Copy(fGroundTarget, g_fNadeSolveTarget[iClient], 3);
+	GetClientAbsOrigin(iClient, g_fNadeSolvedOrigin[iClient]);
 	g_iNadeSolveDefIndex[iClient] = iNadeDefIndex;
 	g_bNadeResolved[iClient] = false;
 	SwitchWeapon(iClient, iGrenadeSlot);
@@ -3081,4 +3554,1167 @@ void ResetNadeTimestamps()
 		sNade.fTimestamp = 0.0;
 		g_aNades.SetArray(i, sNade);
 	}
+}
+
+// =====================================================================
+// 战术指挥：sm_mark（鼠标中键）
+//   1. 读地图的两个 func_bomb_target 作为 A/B 点
+//   2. 以玩家为原点，算「标记方向」与「到 A 方向」「到 B 方向」的夹角
+//   3. 夹角更小的那个点就是目标（墙挡不住方向判定）
+//   4. 4 秒内连按 Nth 次 → 派 N 个队友过去（带包优先，其余按距离近的）
+// =====================================================================
+
+// func_bomb_target 是 brush 实体：多数地图上它的 m_vecOrigin 就是 (0,0,0)，
+// 直接拿它会让 A/B 两点完全重合，cosA == cosB，sm_mark 永远走"方向不明确"分支。
+// 这里按可靠性依次回退：m_vecAbsOrigin → m_vecOrigin → 碰撞包围盒中点。
+static bool IsTinyVec(const float fVec[3])
+{
+    return (FloatAbs(fVec[0]) < 0.5 && FloatAbs(fVec[1]) < 0.5 && FloatAbs(fVec[2]) < 0.5);
+}
+
+// 把一个悬空的坐标垂直投射到地面。
+// 只用于"让 bot 走到包点"这类需要真实落点的地方；角度计算不受影响。
+static void SnapToFloor(float fPos[3])
+{
+    float fStart[3], fEnd[3];
+    fStart[0] = fPos[0]; fStart[1] = fPos[1]; fStart[2] = fPos[2] + 64.0;
+    fEnd[0]   = fPos[0]; fEnd[1]   = fPos[1]; fEnd[2]   = fPos[2] - 1024.0;
+
+    TR_TraceRayFilter(fStart, fEnd, MASK_SOLID, RayType_EndPoint, TraceFilter_Ground);
+    if (TR_DidHit())
+    {
+        float fHit[3];
+        TR_GetEndPosition(fHit);
+        fPos[0] = fHit[0];
+        fPos[1] = fHit[1];
+        fPos[2] = fHit[2] + 8.0;   // 抬高 8 单位，避免落点嵌进地面
+    }
+}
+
+static void GetBombSiteCenter(int iEnt, float fOut[3])
+{
+    fOut[0] = 0.0; fOut[1] = 0.0; fOut[2] = 0.0;
+
+    // 1) datamap：brush 模型的绝对原点，通常就是包围盒中心
+    if (HasEntProp(iEnt, Prop_Data, "m_vecAbsOrigin"))
+    {
+        float fAbs[3];
+        fAbs[0] = 0.0; fAbs[1] = 0.0; fAbs[2] = 0.0;
+        GetEntPropVector(iEnt, Prop_Data, "m_vecAbsOrigin", fAbs);
+        if (!IsTinyVec(fAbs))
+        {
+            fOut[0] = fAbs[0]; fOut[1] = fAbs[1]; fOut[2] = fAbs[2];
+            return;
+        }
+    }
+
+    // 2) sendprop origin
+    float fOrg[3];
+    fOrg[0] = 0.0; fOrg[1] = 0.0; fOrg[2] = 0.0;
+    if (HasEntProp(iEnt, Prop_Send, "m_vecOrigin"))
+        GetEntPropVector(iEnt, Prop_Send, "m_vecOrigin", fOrg);
+
+    if (!IsTinyVec(fOrg))
+    {
+        fOut[0] = fOrg[0]; fOut[1] = fOrg[1]; fOut[2] = fOrg[2];
+        return;
+    }
+
+    // 3) 局部包围盒中点 + origin
+    float fMins[3], fMaxs[3];
+    fMins[0] = 0.0; fMins[1] = 0.0; fMins[2] = 0.0;
+    fMaxs[0] = 0.0; fMaxs[1] = 0.0; fMaxs[2] = 0.0;
+    if (HasEntProp(iEnt, Prop_Send, "m_vecMins"))
+        GetEntPropVector(iEnt, Prop_Send, "m_vecMins", fMins);
+    if (HasEntProp(iEnt, Prop_Send, "m_vecMaxs"))
+        GetEntPropVector(iEnt, Prop_Send, "m_vecMaxs", fMaxs);
+
+    for (int k = 0; k < 3; k++)
+        fOut[k] = fOrg[k] + (fMins[k] + fMaxs[k]) * 0.5;
+
+    // 全部失败：至少保留 origin，不要留零值
+    if (IsTinyVec(fOut))
+    {
+        fOut[0] = fOrg[0]; fOut[1] = fOrg[1]; fOut[2] = fOrg[2];
+    }
+}
+
+void DetectBombsites()
+{
+    g_bSitesReady = false;
+    g_iMarkCount = 0;
+    g_fLastMark = 0.0;
+    Array_Fill(g_iSquadTarget, MAXPLAYERS + 1, 0);
+    Array_Fill(g_fLastMoveIssue, MAXPLAYERS + 1, 0.0);
+    Array_Fill(g_fSquadLastDist, MAXPLAYERS + 1, 0.0);
+    Array_Fill(g_iSquadStall, MAXPLAYERS + 1, 0);
+
+    int iFound = 0;
+    int iEnt = -1;
+    while ((iEnt = FindEntityByClassname(iEnt, "func_bomb_target")) != -1)
+    {
+        float fPos[3];
+        GetBombSiteCenter(iEnt, fPos);
+        // func_bomb_target 的 origin 是笔刷体积中心，通常悬在半空（实测 A 点 z=144）。
+        // 把 bot 派到空中点，导航找不到落点就会原地打转，所以先垂直投射落到地面。
+        SnapToFloor(fPos);
+
+        // 逐个打印，用来判断"只探到 1 个包点"是地图本身只有一个，
+        // 还是探测逻辑漏了（正常 de_ 图应该有 2 条）
+        LogMessage("[sm_mark] bomb_target #%d  ent=%d  origin=(%.1f, %.1f, %.1f)",
+                   iFound, iEnt, fPos[0], fPos[1], fPos[2]);
+
+        if (iFound == 0)
+        {
+            g_fSiteA[0] = fPos[0]; g_fSiteA[1] = fPos[1]; g_fSiteA[2] = fPos[2];
+        }
+        else if (iFound == 1)
+        {
+            g_fSiteB[0] = fPos[0]; g_fSiteB[1] = fPos[1]; g_fSiteB[2] = fPos[2];
+        }
+        iFound++;
+        if (iFound >= 2)
+            break;
+    }
+
+    // 只有一个包点时把 B 点设成 A 点，避免 sm_mark 用未初始化坐标做夹角计算
+    if (iFound == 1)
+    {
+        g_fSiteB[0] = g_fSiteA[0]; g_fSiteB[1] = g_fSiteA[1]; g_fSiteB[2] = g_fSiteA[2];
+    }
+
+    g_bSitesReady = (iFound >= 1);
+
+    if (iFound >= 1)
+    {
+        LogMessage("[sm_mark] 包点 A = (%.1f, %.1f, %.1f)  B = (%.1f, %.1f, %.1f)  count=%d",
+                   g_fSiteA[0], g_fSiteA[1], g_fSiteA[2],
+                   g_fSiteB[0], g_fSiteB[1], g_fSiteB[2], iFound);
+    }
+}
+
+// CS:GO 里通过 bind 或控制台直接输入时，RegConsoleCmd 的 client 参数是 0
+// （命令走服务器控制台通道，不带玩家 index）。
+// 本地 listen server 只有一个真人，直接解析成他；不唯一就放弃，避免误派别人的兵。
+static int FindLocalPlayer()
+{
+    int iFound = 0;
+    int iCount = 0;
+
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (!IsClientConnected(i) || IsFakeClient(i))
+            continue;
+
+        iFound = i;
+        iCount++;
+    }
+
+    return (iCount == 1) ? iFound : 0;
+}
+
+public Action Command_Mark(int client, int args)
+{
+    // client == 0 是 bind / 控制台的常态，必须先解析，否则整条命令等于不存在
+    if (client < 1 || client > MaxClients)
+    {
+        int iResolved = FindLocalPlayer();
+        if (iResolved == 0)
+        {
+            PrintToServer("[sm_mark] 无法确定操作者（client=%d，且真人玩家数不为 1）", client);
+            return Plugin_Handled;
+        }
+        PrintToServer("[sm_mark] client=%d → 已解析为本地玩家 slot=%d", client, iResolved);
+        client = iResolved;
+    }
+
+    if (IsFakeClient(client))
+    {
+        PrintToServer("[sm_mark] 忽略 bot 的调用（client=%d）", client);
+        return Plugin_Handled;
+    }
+
+    // 无条件回显到服务器控制台：listen server 下玩家自己的控制台就能看到。
+    // 用来区分"命令没执行"和"执行了但只看聊天框没看见"。
+    PrintToServer("[sm_mark] 触发 client=%d args=%d sitesReady=%d alive=%d",
+                  client, args, g_bSitesReady ? 1 : 0, IsPlayerAlive(client) ? 1 : 0);
+
+    // sm plugins reload 之后 OnMapStart 不会再触发，包点表是空的。
+    // 这里懒加载一次，省得为了用 sm_mark 还要 changelevel 打断当前局。
+    if (!g_bSitesReady)
+        DetectBombsites();
+
+    if (!g_bSitesReady)
+    {
+        PrintToChat(client, "\x04[战术]\x01 这张图没有包点，无法指挥");
+        PrintToServer("[sm_mark] 中断：sitesReady=false（懒加载后仍无包点）");
+        return Plugin_Handled;
+    }
+
+    if (!IsPlayerAlive(client))
+    {
+        PrintToChat(client, "\x04[战术]\x01 死了不能标记");
+        PrintToServer("[sm_mark] 中断：玩家已死亡");
+        return Plugin_Handled;
+    }
+
+    // ---- 1. 取标记方向 ----
+    // 直接用视线朝向当方向向量（GetAngleVectors 返回的必然是单位向量）。
+    // 以前的写法是"射线落点 - 眼睛"：落点贴在墙上时这个向量会退化趋零，
+    // normalize 之后 cos 比较全部失效，(cosA > cosB) 恒为 false，于是永远判成 B 点。
+    float fEye[3], fAng[3], fMark[3];
+    GetClientEyePosition(client, fEye);
+    GetClientEyeAngles(client, fAng);
+    GetAngleVectors(fAng, fMark, NULL_VECTOR, NULL_VECTOR);
+
+    // ---- 2. 站在包点上的保护 ----
+    // 必须用归一化【之前】的真实距离判断。
+    // 老代码在 NormalizeVector 之后才 GetVectorLength，结果恒为 1.0；
+    // 而单精度误差常让它变成 0.99999994，(fLen < 1.0) 成立，
+    // 于是"瞄哪儿都说你站在包点上"，大约一半概率误触发。
+    float fDistA = GetVectorDistance(fEye, g_fSiteA);
+    float fDistB = GetVectorDistance(fEye, g_fSiteB);
+    if (fDistA < 150.0 || fDistB < 150.0)
+    {
+        PrintToChat(client, "\x04[战术]\x01 你正站在包点上（距 A \x03%.0f\x01，距 B \x03%.0f\x01），走开几步再标记",
+                    fDistA, fDistB);
+        PrintToServer("[sm_mark] 中断：玩家在包点上 distA=%.2f distB=%.2f", fDistA, fDistB);
+        return Plugin_Handled;
+    }
+
+    float fA[3], fB[3];
+    for (int i = 0; i < 3; i++)
+    {
+        fA[i] = g_fSiteA[i] - fEye[i];
+        fB[i] = g_fSiteB[i] - fEye[i];
+    }
+    NormalizeVector(fA, fA);
+    NormalizeVector(fB, fB);
+
+    float cosA = GetVectorDotProduct(fMark, fA);
+    float cosB = GetVectorDotProduct(fMark, fB);
+
+    // 只探到 1 个包点（或者两个包点重合）时，A/B 夹角判定没有意义：
+    // cosA 恒等于 cosB，永远命中"方向不明确"然后一个兵都不派。
+    // 这种图直接派往那个唯一的点。
+    bool bSingle = (GetVectorDistance(g_fSiteA, g_fSiteB) < 64.0);
+
+    int iSite = 1;
+    if (!bSingle)
+    {
+        if (FloatAbs(cosA - cosB) < 0.15)
+        {
+            PrintToChat(client, "\x04[战术]\x01 方向不明确（接近中线，cosA=%.2f cosB=%.2f），未派兵", cosA, cosB);
+            PrintToServer("[sm_mark] 中断：方向不明确 cosA=%.3f cosB=%.3f diff=%.3f",
+                          cosA, cosB, FloatAbs(cosA - cosB));
+            return Plugin_Handled;
+        }
+        iSite = (cosA > cosB) ? 1 : 2;   // 1=A 2=B
+    }
+
+    // ---- 3. 连按计数（4 秒窗口）----
+    float fNow = GetGameTime();
+    if (fNow - g_fLastMark > 4.0)
+        g_iMarkCount = 0;
+    g_fLastMark = fNow;
+    g_iMarkCount = (g_iMarkCount % 4) + 1;
+
+    int iWant = g_iMarkCount;
+    int iAssigned = AssignSquad(client, iSite, iWant);
+
+    char szSite[24];
+    if (bSingle)
+        strcopy(szSite, sizeof(szSite), "唯一包点");
+    else
+        strcopy(szSite, sizeof(szSite), (iSite == 1) ? "A点" : "B点");
+    PrintToChat(client, "\x04[战术]\x01 派 \x03%d\x01 人前往 \x03%s\x01（第 %d 次标记）",
+                iAssigned, szSite, g_iMarkCount);
+    PrintToServer("[sm_mark] OK site=%s markCount=%d assigned=%d target=(%.0f,%.0f,%.0f) cosA=%.3f cosB=%.3f",
+                  szSite, g_iMarkCount, iAssigned,
+                  (iSite == 1) ? g_fSiteA[0] : g_fSiteB[0],
+                  (iSite == 1) ? g_fSiteA[1] : g_fSiteB[1],
+                  (iSite == 1) ? g_fSiteA[2] : g_fSiteB[2],
+                  cosA, cosB);
+
+    return Plugin_Handled;
+}
+
+// 诊断：打印三个高频开关的当前状态，便于确认测试组合
+public Action Command_BSStatus(int client, int args)
+{
+    PrintToServer("===== bot_stuff 高频开关 =====");
+    PrintToServer("  bs_think   = %d  (每帧 SDKHook_ThinkPost)",
+                  g_cvEnableThink    != null ? g_cvEnableThink.IntValue    : -1);
+    PrintToServer("  bs_timers  = %d  (0.5~1s 重复 timer)",
+                  g_cvEnableTimers   != null ? g_cvEnableTimers.IntValue   : -1);
+    PrintToServer("  bs_detours = %d  (6 个 DHook detour)",
+                  g_cvEnableDetours  != null ? g_cvEnableDetours.IntValue  : -1);
+    PrintToServer("  修改后需 changelevel 生效");
+
+    if (client > 0 && client <= MaxClients)
+        PrintToChat(client, "\x04[bot_stuff]\x01 开关状态已输出到控制台");
+
+    return Plugin_Handled;
+}
+
+// 诊断：把包点坐标、标记计数、每个 bot 的队伍/存活/指派状态全打到服务器控制台。
+// listen server 下 PrintToServer 会直接显示在玩家自己的控制台里。
+public Action Command_MarkStatus(int client, int args)
+{
+    PrintToServer("===== sm_mark 状态 =====");
+    PrintToServer("sitesReady=%d  A=(%.0f, %.0f, %.0f)  B=(%.0f, %.0f, %.0f)",
+                  g_bSitesReady ? 1 : 0,
+                  g_fSiteA[0], g_fSiteA[1], g_fSiteA[2],
+                  g_fSiteB[0], g_fSiteB[1], g_fSiteB[2]);
+    PrintToServer("markCount=%d  lastMark=%.2f", g_iMarkCount, g_fLastMark);
+
+    int iFake = 0;
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (!IsValidClient(i))
+            continue;
+
+        if (IsFakeClient(i))
+            iFake++;
+
+        PrintToServer("  slot %2d  fake=%d  team=%d  alive=%d  squad=%d",
+                      i, IsFakeClient(i) ? 1 : 0, GetClientTeam(i),
+                      IsPlayerAlive(i) ? 1 : 0, g_iSquadTarget[i]);
+    }
+    PrintToServer("bots=%d", iFake);
+
+    if (client > 0 && client <= MaxClients)
+        PrintToChat(client, "\x04[战术]\x01 诊断信息已输出到控制台");
+
+    return Plugin_Handled;
+}
+
+// A/B 标签是靠 func_bomb_target 的实体遍历顺序硬分的，和地图上真实的 A/B 没有必然关系。
+// 如果发现标记方向是对的、但聊天框里的 A/B 说反了，执行一次 sm_mark_swap 换过来。
+// 每张图各自独立（换图会重新探测，需要再换一次）。
+public Action Command_MarkSwap(int client, int args)
+{
+    if (!g_bSitesReady)
+        DetectBombsites();
+
+    if (!g_bSitesReady)
+    {
+        PrintToServer("[sm_mark_swap] 中断：这张图没有包点");
+        return Plugin_Handled;
+    }
+
+    float fTmp[3];
+    for (int i = 0; i < 3; i++)
+    {
+        fTmp[i]     = g_fSiteA[i];
+        g_fSiteA[i] = g_fSiteB[i];
+        g_fSiteB[i] = fTmp[i];
+    }
+
+    LogMessage("[sm_mark_swap] A/B 已交换：A = (%.1f, %.1f, %.1f)  B = (%.1f, %.1f, %.1f)",
+               g_fSiteA[0], g_fSiteA[1], g_fSiteA[2],
+               g_fSiteB[0], g_fSiteB[1], g_fSiteB[2]);
+
+    int iTo = (client >= 1 && client <= MaxClients) ? client : FindLocalPlayer();
+    if (iTo != 0)
+    {
+        PrintToChat(iTo, "\x04[战术]\x01 A/B 标签已交换，再标一次验证");
+        PrintToServer("[sm_mark_swap] 完成后 A = (%.1f, %.1f, %.1f)  B = (%.1f, %.1f, %.1f)",
+                      g_fSiteA[0], g_fSiteA[1], g_fSiteA[2],
+                      g_fSiteB[0], g_fSiteB[1], g_fSiteB[2]);
+    }
+    return Plugin_Handled;
+}
+
+// 从玩家同队的存活 bot 里挑 n 个派往 iSite；带包者优先，其余按距离近的
+int AssignSquad(int client, int iSite, int iWant)
+{
+    int iTeam = GetClientTeam(client);
+    int iBots[MAXPLAYERS];
+    int iCount = 0;
+
+    for (int i = 1; i <= MaxClients; i++)
+    {
+        if (i == client)
+            continue;
+        if (!IsValidClient(i) || !IsFakeClient(i))
+            continue;
+        if (GetClientTeam(i) != iTeam || !IsPlayerAlive(i))
+            continue;
+        iBots[iCount++] = i;
+    }
+
+    if (iCount == 0)
+        return 0;
+
+    float fTarget[3];
+    if (iSite == 1)
+    {
+        fTarget[0] = g_fSiteA[0]; fTarget[1] = g_fSiteA[1]; fTarget[2] = g_fSiteA[2];
+    }
+    else
+    {
+        fTarget[0] = g_fSiteB[0]; fTarget[1] = g_fSiteB[1]; fTarget[2] = g_fSiteB[2];
+    }
+
+    // 按到目标点距离升序冒泡
+    for (int i = 0; i < iCount - 1; i++)
+    {
+        for (int j = i + 1; j < iCount; j++)
+        {
+            float fP1[3], fP2[3];
+            GetClientAbsOrigin(iBots[i], fP1);
+            GetClientAbsOrigin(iBots[j], fP2);
+            if (GetVectorDistance(fP1, fTarget) > GetVectorDistance(fP2, fTarget))
+            {
+                int iTmp = iBots[i];
+                iBots[i] = iBots[j];
+                iBots[j] = iTmp;
+            }
+        }
+    }
+
+    // 带 C4 的 bot 必须入选。
+    // 注意：CS:GO 的玩家实体上并没有 m_bHasC4 这个 sendprop，
+    // 对 player slot 读它会抛 "Property m_bHasC4 not found"。
+    // 正确做法与 FindLooseBomb 一致：遍历 weapon_c4 实体、看它的 owner 是否在候选列表里。
+    int iCarrier = FindSquadC4Carrier(iCount, iBots);
+
+    int iAssigned = 0;
+    if (iCarrier != 0)
+    {
+        MoveBotToSite(iCarrier, iSite, fTarget);
+        iAssigned++;
+    }
+
+    for (int i = 0; i < iCount && iAssigned < iWant; i++)
+    {
+        if (iBots[i] == iCarrier)
+            continue;
+        MoveBotToSite(iBots[i], iSite, fTarget);
+        iAssigned++;
+    }
+
+    return iAssigned;
+}
+
+// 在候选 bot 列表里找出当前持有 C4 的那个。
+// 通过 weapon_c4 实体的 m_hOwnerEntity 反查，而不是读玩家身上的 m_bHasC4（该 sendprop 不存在）。
+int FindSquadC4Carrier(int iCount, const int[] iBots)
+{
+    int iEnt = -1;
+    while ((iEnt = FindEntityByClassname(iEnt, "weapon_c4")) != -1)
+    {
+        int iOwner = GetEntPropEnt(iEnt, Prop_Send, "m_hOwnerEntity");
+        if (!IsValidClient(iOwner))
+            continue;
+
+        for (int k = 0; k < iCount; k++)
+        {
+            if (iBots[k] == iOwner)
+                return iOwner;
+        }
+    }
+    return 0;
+}
+
+void MoveBotToSite(int iBot, int iSite, float fTarget[3])
+{
+    g_iSquadTarget[iBot] = iSite;
+    g_fSquadPos[iBot][0] = fTarget[0];
+    g_fSquadPos[iBot][1] = fTarget[1];
+    g_fSquadPos[iBot][2] = fTarget[2];
+    g_fSquadLastDist[iBot] = 0.0;
+    g_iSquadStall[iBot] = 0;
+
+    // 节流间隔必须大于重申间隔，否则每次重申都会绕过节流重新下一次导航指令，
+    // bot 的路径状态被反复重置 —— 表现就是在原地徘徊、永远走不到 B 点。
+    SmartBotMoveTo(iBot, fTarget, FASTEST_ROUTE, 4.0);
+
+    // 每 4 秒重申一次（原来 1.5 秒），直到进点、判定走不到、或回合结束
+    if (g_hSquadTimer[iBot] != null)
+    {
+        KillTimer(g_hSquadTimer[iBot]);
+        g_hSquadTimer[iBot] = null;
+    }
+
+    g_hSquadTimer[iBot] = CreateTimer(4.0, Timer_ReassertSquadMove,
+                                      GetClientUserId(iBot),
+                                      TIMER_REPEAT | TIMER_FLAG_NO_MAPCHANGE);
+}
+
+public Action Timer_ReassertSquadMove(Handle hTimer, any iUserId)
+{
+    int iBot = GetClientOfUserId(iUserId);
+    if (iBot <= 0 || iBot > MaxClients)
+        return Plugin_Stop;
+
+    if (g_iSquadTarget[iBot] == 0 || !IsValidClient(iBot) || !IsFakeClient(iBot) || !IsPlayerAlive(iBot))
+    {
+        if (iBot >= 1 && iBot <= MaxClients)
+        {
+            g_hSquadTimer[iBot] = null;
+            g_iSquadTarget[iBot] = 0;
+        }
+        return Plugin_Stop;
+    }
+
+    float fPos[3];
+    GetClientAbsOrigin(iBot, fPos);
+    float fDist = GetVectorDistance(fPos, g_fSquadPos[iBot]);
+
+    if (fDist < 300.0)
+    {
+        // 已经进点，交还给 bot 自身任务逻辑（下包 / 守点）
+        g_hSquadTimer[iBot] = null;
+        g_iSquadTarget[iBot] = 0;
+        g_iSquadStall[iBot] = 0;
+        g_fSquadLastDist[iBot] = 0.0;
+        return Plugin_Stop;
+    }
+
+    // 停滞检测：连续 5 次（约 20 秒）距离没有缩短 64 单位以上，
+    // 说明这个目标点走不到（常见于坐标落在几何体内部或不可达区域），
+    // 立刻释放给 bot 自己的 AI，别再让它原地打转。
+    if (g_fSquadLastDist[iBot] <= 0.0)
+    {
+        g_fSquadLastDist[iBot] = fDist;
+    }
+    else if (g_fSquadLastDist[iBot] - fDist < 64.0)
+    {
+        if (++g_iSquadStall[iBot] >= 5)
+        {
+            g_hSquadTimer[iBot] = null;
+            g_iSquadTarget[iBot] = 0;
+            g_iSquadStall[iBot] = 0;
+            g_fSquadLastDist[iBot] = 0.0;
+            return Plugin_Stop;
+        }
+    }
+    else
+    {
+        g_iSquadStall[iBot] = 0;
+        g_fSquadLastDist[iBot] = fDist;
+    }
+
+    SmartBotMoveTo(iBot, g_fSquadPos[iBot], FASTEST_ROUTE, 4.0);
+    return Plugin_Continue;
+}
+
+public bool TraceFilter_IgnoreSelf(int iEntity, int iContentsMask, any iData)
+{
+    if (iEntity == iData)
+        return false;
+
+    // 队友 bot 常常挡在玩家正前方，会让标记射线打在 bot 身上导致方向判定偏移
+    if (iEntity >= 1 && iEntity <= MaxClients && IsFakeClient(iEntity))
+        return false;
+
+    return true;
+}
+
+// =====================================================================
+// AI 回合战术导演与对枪变招系统
+// =====================================================================
+
+void LoadMapTactics(const char[] szMap)
+{
+	g_bTacticsMapLoaded = false;
+	g_iSiteAIdx = 0;
+	for (int i = 0; i < view_as<int>(TP_COUNT); i++)
+		g_bHasTacticPt[i] = false;
+
+	char szPath[PLATFORM_MAX_PATH];
+	BuildPath(Path_SM, szPath, sizeof(szPath), "configs/bot_tactics.cfg");
+	if (!FileExists(szPath))
+		return;
+
+	KeyValues hKv = new KeyValues("BotTactics");
+	if (!hKv.ImportFromFile(szPath) || !hKv.JumpToKey(szMap))
+	{
+		delete hKv;
+		return;
+	}
+
+	static const char szKeys[view_as<int>(TP_COUNT)][] = {
+		"t_a_main", "t_a_split", "t_mid", "t_b_main", "t_b_split",
+		"ct_push_a", "ct_push_mid", "ct_push_b", "ct_flank"
+	};
+
+	int iLoaded = 0;
+	for (int i = 0; i < view_as<int>(TP_COUNT); i++)
+	{
+		float fVec[3];
+		hKv.GetVector(szKeys[i], fVec, NULL_VECTOR);
+		if (!IsTinyVec(fVec))
+		{
+			Array_Copy(fVec, g_fTacticPts[i], 3);
+			g_bHasTacticPt[i] = true;
+			iLoaded++;
+		}
+	}
+	delete hKv;
+
+	g_bTacticsMapLoaded = (iLoaded > 0);
+
+	// 利用 t_a_main 到 g_fSiteA / g_fSiteB 的距离自动校准 A/B 包点标签，防止地图 brush 枚举顺序相反
+	if (g_bSitesReady && g_bHasTacticPt[view_as<int>(TP_T_A_MAIN)])
+	{
+		float fDistA = GetVectorDistance(g_fTacticPts[view_as<int>(TP_T_A_MAIN)], g_fSiteA);
+		float fDistB = GetVectorDistance(g_fTacticPts[view_as<int>(TP_T_A_MAIN)], g_fSiteB);
+		if (fDistB < fDistA)
+			g_iSiteAIdx = 1;
+	}
+
+	LogMessage("[bot_tactics] %s 加载 %d/%d 个战术锚点 (siteA_idx=%d)", szMap, iLoaded, view_as<int>(TP_COUNT), g_iSiteAIdx);
+}
+
+void GetRealSitePos(int iSite, float fOut[3])
+{
+	// iSite: 1=A, 2=B
+	bool bUseFirst = ((iSite == 1 && g_iSiteAIdx == 0) || (iSite == 2 && g_iSiteAIdx == 1));
+	if (bUseFirst)
+		Array_Copy(g_fSiteA, fOut, 3);
+	else
+		Array_Copy(g_fSiteB, fOut, 3);
+}
+
+bool GetTacticPointOrSite(TacticPoint ePt, int iFallbackSite, float fOut[3])
+{
+	int iIdx = view_as<int>(ePt);
+	if (g_bHasTacticPt[iIdx])
+	{
+		Array_Copy(g_fTacticPts[iIdx], fOut, 3);
+		return true;
+	}
+	if (g_bSitesReady)
+	{
+		GetRealSitePos(iFallbackSite, fOut);
+		return true;
+	}
+	return false;
+}
+
+void SetBotTacticPlan(int iBot, BotRole eRole, int iMorale, const float fStage1[3], RouteType eRoute1, const float fStage2[3], RouteType eRoute2, bool bHasStage2 = true)
+{
+	g_eBotRole[iBot] = eRole;
+	g_iBotTacticStage[iBot] = 1;
+	g_bBotHasStage2[iBot] = bHasStage2;
+	Array_Copy(fStage1, g_fBotStage1Goal[iBot], 3);
+	g_eBotStage1Route[iBot] = eRoute1;
+
+	if (bHasStage2)
+	{
+		Array_Copy(fStage2, g_fBotStage2Goal[iBot], 3);
+		g_eBotStage2Route[iBot] = eRoute2;
+	}
+	else
+	{
+		Array_Copy(fStage1, g_fBotStage2Goal[iBot], 3);
+		g_eBotStage2Route[iBot] = eRoute1;
+	}
+
+	g_fTacticLastDist[iBot] = 0.0;
+	g_iTacticStall[iBot] = 0;
+
+	SetEntData(iBot, g_iBotMoraleOffset, iMorale);
+	if (eRole == ROLE_FAKE_WAIT || eRole == ROLE_LURKER)
+		SetDisposition(iBot, OPPORTUNITY_FIRE);
+}
+
+void CollectTeamBotsForTactics(int iTeam, int[] iBots, int &iCount)
+{
+	iCount = 0;
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (IsValidClient(i) && IsFakeClient(i) && IsPlayerAlive(i) && GetClientTeam(i) == iTeam)
+			iBots[iCount++] = i;
+	}
+	// 洗牌打乱顺序，避免每回合固定由同一 slot 担任突破/老六
+	for (int i = iCount - 1; i > 0; i--)
+	{
+		int j = Math_GetRandomInt(0, i);
+		int iTmp = iBots[i];
+		iBots[i] = iBots[j];
+		iBots[j] = iTmp;
+	}
+}
+
+void GetTPlaybookName(TPlaybook ePlay, char[] szOut, int iMaxLen)
+{
+	switch (ePlay)
+	{
+		case TPLAY_RUSH_A:      strcopy(szOut, iMaxLen, "全员提速 Rush A");
+		case TPLAY_RUSH_B:      strcopy(szOut, iMaxLen, "全员提速 Rush B");
+		case TPLAY_DEFAULT_A:   strcopy(szOut, iMaxLen, "默认控图后集结打 A");
+		case TPLAY_DEFAULT_B:   strcopy(szOut, iMaxLen, "默认控图后集结打 B");
+		case TPLAY_SPLIT_A:     strcopy(szOut, iMaxLen, "中路夹 A（双线同步）");
+		case TPLAY_SPLIT_B:     strcopy(szOut, iMaxLen, "中路夹 B（双线同步）");
+		case TPLAY_FAKE_A_TO_B: strcopy(szOut, iMaxLen, "佯攻 A 转真打 B（带包静默等）");
+		case TPLAY_FAKE_B_TO_A: strcopy(szOut, iMaxLen, "佯攻 B 转真打 A（带包静默等）");
+		case TPLAY_LURK_A:      strcopy(szOut, iMaxLen, "4 人打 A + 1 名老六单摸 B");
+		case TPLAY_LURK_B:      strcopy(szOut, iMaxLen, "4 人打 B + 1 名老六单摸 A");
+		default:                strcopy(szOut, iMaxLen, "自由默认");
+	}
+}
+
+void GetCTPlaybookName(CTPlaybook ePlay, char[] szOut, int iMaxLen)
+{
+	switch (ePlay)
+	{
+		case CTPLAY_STANDARD:    strcopy(szOut, iMaxLen, "标准防守（2-1-2）");
+		case CTPLAY_PUSH_A:      strcopy(szOut, iMaxLen, "开局主动前压抢 A 信息");
+		case CTPLAY_PUSH_MID:    strcopy(szOut, iMaxLen, "开局前压中路反清");
+		case CTPLAY_PUSH_B:      strcopy(szOut, iMaxLen, "开局主动前压抢 B 信息");
+		case CTPLAY_STACK_A:     strcopy(szOut, iMaxLen, "重兵赌 A（4A-1B）");
+		case CTPLAY_STACK_B:     strcopy(szOut, iMaxLen, "重兵赌 B（1A-4B）");
+		case CTPLAY_MID_CONTEST: strcopy(szOut, iMaxLen, "中路双人强控协同");
+		default:                 strcopy(szOut, iMaxLen, "自由防守");
+	}
+}
+
+TPlaybook PickTPlaybook(int iAvgMoney, int iHalfRound)
+{
+	bool bLowBuy = (g_iCurrentRound == 0 || g_iCurrentRound == iHalfRound || iAvgMoney < 2500);
+	TPlaybook ePick = TPLAY_NONE;
+
+	for (int attempt = 0; attempt < 6; attempt++)
+	{
+		int iRoll = Math_GetRandomInt(1, 100);
+		bool bSiteA = (Math_GetRandomInt(0, 1) == 0);
+
+		if (bLowBuy)
+		{
+			if (iRoll <= 50)      ePick = bSiteA ? TPLAY_RUSH_A : TPLAY_RUSH_B;
+			else if (iRoll <= 75) ePick = bSiteA ? TPLAY_SPLIT_A : TPLAY_SPLIT_B;
+			else if (iRoll <= 90) ePick = bSiteA ? TPLAY_FAKE_A_TO_B : TPLAY_FAKE_B_TO_A;
+			else                  ePick = bSiteA ? TPLAY_LURK_A : TPLAY_LURK_B;
+		}
+		else
+		{
+			if (iRoll <= 15)      ePick = bSiteA ? TPLAY_RUSH_A : TPLAY_RUSH_B;
+			else if (iRoll <= 40) ePick = bSiteA ? TPLAY_DEFAULT_A : TPLAY_DEFAULT_B;
+			else if (iRoll <= 65) ePick = bSiteA ? TPLAY_SPLIT_A : TPLAY_SPLIT_B;
+			else if (iRoll <= 85) ePick = bSiteA ? TPLAY_FAKE_A_TO_B : TPLAY_FAKE_B_TO_A;
+			else                  ePick = bSiteA ? TPLAY_LURK_A : TPLAY_LURK_B;
+		}
+
+		// 若当前地图无战术锚点，只保留 Rush 剧本即可正常跑
+		if (!g_bTacticsMapLoaded && ePick != TPLAY_RUSH_A && ePick != TPLAY_RUSH_B)
+			ePick = bSiteA ? TPLAY_RUSH_A : TPLAY_RUSH_B;
+
+		if (ePick != g_eLastTPlaybook)
+			break;
+	}
+	return ePick;
+}
+
+CTPlaybook PickCTPlaybook(int iAvgMoney, int iHalfRound)
+{
+	bool bLowBuy = (g_iCurrentRound == 0 || g_iCurrentRound == iHalfRound || iAvgMoney < 2800);
+	CTPlaybook ePick = CTPLAY_NONE;
+
+	for (int attempt = 0; attempt < 6; attempt++)
+	{
+		int iRoll = Math_GetRandomInt(1, 100);
+		if (bLowBuy)
+		{
+			if (iRoll <= 22)      ePick = CTPLAY_STACK_A;
+			else if (iRoll <= 45) ePick = CTPLAY_STACK_B;
+			else if (iRoll <= 55) ePick = CTPLAY_PUSH_A;
+			else if (iRoll <= 65) ePick = CTPLAY_PUSH_MID;
+			else if (iRoll <= 75) ePick = CTPLAY_PUSH_B;
+			else                  ePick = CTPLAY_STANDARD;
+		}
+		else
+		{
+			if (iRoll <= 30)      ePick = CTPLAY_STANDARD;
+			else if (iRoll <= 40) ePick = CTPLAY_PUSH_A;
+			else if (iRoll <= 50) ePick = CTPLAY_PUSH_MID;
+			else if (iRoll <= 60) ePick = CTPLAY_PUSH_B;
+			else if (iRoll <= 85) ePick = CTPLAY_MID_CONTEST;
+			else if (iRoll <= 92) ePick = CTPLAY_STACK_A;
+			else                  ePick = CTPLAY_STACK_B;
+		}
+
+		if (!g_bTacticsMapLoaded && (ePick == CTPLAY_PUSH_A || ePick == CTPLAY_PUSH_MID || ePick == CTPLAY_PUSH_B || ePick == CTPLAY_MID_CONTEST))
+			ePick = (Math_GetRandomInt(0, 1) == 0) ? CTPLAY_STACK_A : CTPLAY_STACK_B;
+
+		if (ePick != g_eLastCTPlaybook)
+			break;
+	}
+	return ePick;
+}
+
+void PlanRoundTactics()
+{
+	if (!g_bSitesReady)
+		return;
+
+	int iHalfRound = g_cvMaxRounds.IntValue / 2;
+	float fFreeze = g_cvFreezeTime.FloatValue;
+
+	// ---------- T 方剧本 ----------
+	int iTBots[MAXPLAYERS], iTCount = 0;
+	CollectTeamBotsForTactics(CS_TEAM_T, iTBots, iTCount);
+	g_eTPlaybook = PickTPlaybook(g_iAvgMoneyT, iHalfRound);
+	g_eLastTPlaybook = g_eTPlaybook;
+	g_bTExecuteTriggered = false;
+
+	float fSiteA[3], fSiteB[3], fMid[3], fAMain[3], fASplit[3], fBMain[3], fBSplit[3];
+	GetRealSitePos(1, fSiteA);
+	GetRealSitePos(2, fSiteB);
+	GetTacticPointOrSite(TP_T_MID, 1, fMid);
+	GetTacticPointOrSite(TP_T_A_MAIN, 1, fAMain);
+	GetTacticPointOrSite(TP_T_A_SPLIT, 1, fASplit);
+	GetTacticPointOrSite(TP_T_B_MAIN, 2, fBMain);
+	GetTacticPointOrSite(TP_T_B_SPLIT, 2, fBSplit);
+
+	int iCarrier = FindSquadC4Carrier(iTCount, iTBots);
+	// 把 C4 携带者换到下标 0，方便 Fake / Lurk 保证带包者处于安全/主攻位
+	if (iCarrier != 0)
+	{
+		for (int i = 0; i < iTCount; i++)
+		{
+			if (iTBots[i] == iCarrier)
+			{
+				iTBots[i] = iTBots[0];
+				iTBots[0] = iCarrier;
+				break;
+			}
+		}
+	}
+
+	switch (g_eTPlaybook)
+	{
+		case TPLAY_RUSH_A, TPLAY_RUSH_B:
+		{
+			bool bToA = (g_eTPlaybook == TPLAY_RUSH_A);
+			float fTarget[3];
+			Array_Copy(bToA ? fSiteA : fSiteB, fTarget, 3);
+			g_fTExecuteTime = g_fRoundStart + fFreeze;
+			g_bTExecuteTriggered = true;
+			for (int i = 0; i < iTCount; i++)
+				SetBotTacticPlan(iTBots[i], ROLE_ENTRY, 2, fTarget, FASTEST_ROUTE, fTarget, FASTEST_ROUTE, false);
+		}
+		case TPLAY_DEFAULT_A, TPLAY_DEFAULT_B:
+		{
+			bool bToA = (g_eTPlaybook == TPLAY_DEFAULT_A);
+			float fSite[3];
+			Array_Copy(bToA ? fSiteA : fSiteB, fSite, 3);
+			g_fTExecuteTime = g_fRoundStart + fFreeze + Math_GetRandomFloat(16.0, 24.0);
+			for (int i = 0; i < iTCount; i++)
+			{
+				float fHold[3];
+				if (i == 0)      Array_Copy(bToA ? fAMain : fBMain, fHold, 3);
+				else if (i == 1) Array_Copy(fMid, fHold, 3);
+				else if (i == 2) Array_Copy(bToA ? fBMain : fAMain, fHold, 3);
+				else             Array_Copy(bToA ? fASplit : fBSplit, fHold, 3);
+				SetBotTacticPlan(iTBots[i], ROLE_DEFAULT_HOLD, 0, fHold, DEFAULT_ROUTE, fSite, FASTEST_ROUTE, true);
+			}
+		}
+		case TPLAY_SPLIT_A, TPLAY_SPLIT_B:
+		{
+			bool bToA = (g_eTPlaybook == TPLAY_SPLIT_A);
+			float fSite[3];
+			Array_Copy(bToA ? fSiteA : fSiteB, fSite, 3);
+			g_fTExecuteTime = g_fRoundStart + fFreeze + Math_GetRandomFloat(12.0, 18.0);
+			for (int i = 0; i < iTCount; i++)
+			{
+				if (i < 2)
+					SetBotTacticPlan(iTBots[i], ROLE_ENTRY, 1, bToA ? fAMain : fBMain, FASTEST_ROUTE, fSite, FASTEST_ROUTE, true);
+				else
+					SetBotTacticPlan(iTBots[i], ROLE_SPLIT, 1, bToA ? fASplit : fBSplit, DEFAULT_ROUTE, fSite, FASTEST_ROUTE, true);
+			}
+		}
+		case TPLAY_FAKE_A_TO_B, TPLAY_FAKE_B_TO_A:
+		{
+			bool bFakeA = (g_eTPlaybook == TPLAY_FAKE_A_TO_B);
+			float fRealSite[3], fFakePt[3], fWaitPt[3];
+			Array_Copy(bFakeA ? fSiteB : fSiteA, fRealSite, 3);
+			Array_Copy(bFakeA ? fAMain : fBMain, fFakePt, 3);
+			Array_Copy(bFakeA ? fBMain : fAMain, fWaitPt, 3);
+			g_fTExecuteTime = g_fRoundStart + fFreeze + Math_GetRandomFloat(14.0, 20.0);
+			for (int i = 0; i < iTCount; i++)
+			{
+				// 下标 0（带包者优先）一定进静步等待真攻组；最后 2 名做佯攻组
+				if (i >= iTCount - 2 && i > 0)
+					SetBotTacticPlan(iTBots[i], ROLE_FAKE_DECOY, 1, fFakePt, FASTEST_ROUTE, fRealSite, FASTEST_ROUTE, true);
+				else
+					SetBotTacticPlan(iTBots[i], ROLE_FAKE_WAIT, 0, fWaitPt, SAFEST_ROUTE, fRealSite, FASTEST_ROUTE, true);
+			}
+		}
+		case TPLAY_LURK_A, TPLAY_LURK_B:
+		{
+			bool bToA = (g_eTPlaybook == TPLAY_LURK_A);
+			float fMainSite[3], fLurkPt[3], fMainPt[3];
+			Array_Copy(bToA ? fSiteA : fSiteB, fMainSite, 3);
+			Array_Copy(bToA ? fBMain : fAMain, fLurkPt, 3);
+			Array_Copy(bToA ? fAMain : fBMain, fMainPt, 3);
+			g_fTExecuteTime = g_fRoundStart + fFreeze + Math_GetRandomFloat(10.0, 15.0);
+			for (int i = 0; i < iTCount; i++)
+			{
+				// 最后一个非带包者担任单摸老六
+				if (i == iTCount - 1 && i > 0)
+					SetBotTacticPlan(iTBots[i], ROLE_LURKER, 0, fLurkPt, SAFEST_ROUTE, fLurkPt, SAFEST_ROUTE, false);
+				else
+					SetBotTacticPlan(iTBots[i], ROLE_ENTRY, 1, fMainPt, DEFAULT_ROUTE, fMainSite, FASTEST_ROUTE, true);
+			}
+		}
+	}
+
+	// ---------- CT 方剧本 ----------
+	int iCTBots[MAXPLAYERS], iCTCount = 0;
+	CollectTeamBotsForTactics(CS_TEAM_CT, iCTBots, iCTCount);
+	g_eCTPlaybook = PickCTPlaybook(g_iAvgMoneyCT, iHalfRound);
+	g_eLastCTPlaybook = g_eCTPlaybook;
+	g_fCTPushEndTime = g_fRoundStart + fFreeze + Math_GetRandomFloat(11.0, 16.0);
+
+	float fPushA[3], fPushMid[3], fPushB[3];
+	GetTacticPointOrSite(TP_CT_PUSH_A, 1, fPushA);
+	GetTacticPointOrSite(TP_CT_PUSH_MID, 1, fPushMid);
+	GetTacticPointOrSite(TP_CT_PUSH_B, 2, fPushB);
+
+	switch (g_eCTPlaybook)
+	{
+		case CTPLAY_STANDARD:
+		{
+			for (int i = 0; i < iCTCount; i++)
+			{
+				int iMorale = Math_GetRandomInt(-1, 1);
+				float fGoal[3];
+				if (i < 2)      Array_Copy(fSiteA, fGoal, 3);
+				else if (i < 4) Array_Copy(fSiteB, fGoal, 3);
+				else            Array_Copy(fMid, fGoal, 3);
+				SetBotTacticPlan(iCTBots[i], ROLE_CT_HOLD, iMorale, fGoal, DEFAULT_ROUTE, fGoal, DEFAULT_ROUTE, false);
+			}
+		}
+		case CTPLAY_PUSH_A, CTPLAY_PUSH_MID, CTPLAY_PUSH_B:
+		{
+			float fPushPt[3], fBackSite[3];
+			if (g_eCTPlaybook == CTPLAY_PUSH_A)
+			{
+				Array_Copy(fPushA, fPushPt, 3);
+				Array_Copy(fSiteA, fBackSite, 3);
+			}
+			else if (g_eCTPlaybook == CTPLAY_PUSH_B)
+			{
+				Array_Copy(fPushB, fPushPt, 3);
+				Array_Copy(fSiteB, fBackSite, 3);
+			}
+			else
+			{
+				Array_Copy(fPushMid, fPushPt, 3);
+				Array_Copy(fSiteA, fBackSite, 3);
+			}
+
+			for (int i = 0; i < iCTCount; i++)
+			{
+				if (i < 2)
+					SetBotTacticPlan(iCTBots[i], ROLE_CT_PUSHER, 2, fPushPt, FASTEST_ROUTE, fBackSite, SAFEST_ROUTE, true);
+				else
+				{
+					float fHold[3];
+					Array_Copy((i % 2 == 0) ? fSiteA : fSiteB, fHold, 3);
+					SetBotTacticPlan(iCTBots[i], ROLE_CT_HOLD, 0, fHold, DEFAULT_ROUTE, fHold, DEFAULT_ROUTE, false);
+				}
+			}
+		}
+		case CTPLAY_STACK_A, CTPLAY_STACK_B:
+		{
+			bool bStackA = (g_eCTPlaybook == CTPLAY_STACK_A);
+			for (int i = 0; i < iCTCount; i++)
+			{
+				float fGoal[3];
+				// 4 人重兵赌点，1 人单看另一包点
+				if (i == 0 && iCTCount >= 2)
+					Array_Copy(bStackA ? fSiteB : fSiteA, fGoal, 3);
+				else
+					Array_Copy(bStackA ? fSiteA : fSiteB, fGoal, 3);
+				SetBotTacticPlan(iCTBots[i], ROLE_CT_STACK, 0, fGoal, FASTEST_ROUTE, fGoal, DEFAULT_ROUTE, false);
+			}
+		}
+		case CTPLAY_MID_CONTEST:
+		{
+			for (int i = 0; i < iCTCount; i++)
+			{
+				if (i < 2)
+					SetBotTacticPlan(iCTBots[i], ROLE_CT_MID, 1, fPushMid, DEFAULT_ROUTE, fSiteA, SAFEST_ROUTE, true);
+				else
+				{
+					float fHold[3];
+					Array_Copy((i == 2) ? fSiteA : fSiteB, fHold, 3);
+					SetBotTacticPlan(iCTBots[i], ROLE_CT_HOLD, 0, fHold, DEFAULT_ROUTE, fHold, DEFAULT_ROUTE, false);
+				}
+			}
+		}
+	}
+
+	// 仅向真人玩家所在阵营播报己方战术，避免剧透敌方变招
+	if (g_cvTacticsAnnounce.BoolValue)
+	{
+		char szTName[64], szCTName[64];
+		GetTPlaybookName(g_eTPlaybook, szTName, sizeof(szTName));
+		GetCTPlaybookName(g_eCTPlaybook, szCTName, sizeof(szCTName));
+
+		for (int i = 1; i <= MaxClients; i++)
+		{
+			if (!IsValidClient(i) || IsFakeClient(i))
+				continue;
+			int iTeam = GetClientTeam(i);
+			if (iTeam == CS_TEAM_T)
+				PrintToChat(i, "\x04[战术]\x01 本回合己方剧本：\x03%s\x01（按中键可随时接管）", szTName);
+			else if (iTeam == CS_TEAM_CT)
+				PrintToChat(i, "\x04[战术]\x01 本回合己方剧本：\x03%s\x01（按中键可随时接管）", szCTName);
+		}
+	}
+}
+
+public Action Timer_TacticsUpdate(Handle hTimer, any data)
+{
+	if (!g_cvEnableTactics.BoolValue || !g_bFreezetimeEnd)
+		return Plugin_Continue;
+
+	float fNow = GetGameTime();
+	if (!g_bBombPlanted && !g_bTExecuteTriggered && fNow >= g_fTExecuteTime)
+		g_bTExecuteTriggered = true;
+
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (g_iBotTacticStage[i] == 0)
+			continue;
+		if (g_bBombPlanted && g_eBotRole[i] != ROLE_CT_FLANKER)
+			continue;
+		if (!IsValidClient(i) || !IsFakeClient(i) || !IsPlayerAlive(i))
+		{
+			g_iBotTacticStage[i] = 0;
+			continue;
+		}
+
+		// 玩家 sm_mark 接管、定点道具、投掷中、交火中、下包/拆包/避险时绝对让权
+		if (g_iSquadTarget[i] != 0 || BotMimic_IsPlayerMimicing(i) || g_iDoingSmokeNum[i] != -1 || g_bThrowGrenade[i])
+			continue;
+		if (GetEntData(i, g_iBotNearbyEnemiesOffset) > 0 || GetEntData(i, g_iEnemyVisibleOffset) != 0)
+			continue;
+
+		TaskType eTask = GetTask(i);
+		if (eTask == PLANT_BOMB || eTask == DEFUSE_BOMB || eTask == ESCAPE_FROM_BOMB || eTask == ESCAPE_FROM_FLAMES || eTask == GUARD_LOOSE_BOMB)
+			continue;
+
+		int iTeam = GetClientTeam(i);
+		float fGoal[3];
+		RouteType eRoute;
+
+		if (g_iBotTacticStage[i] == 1)
+		{
+			Array_Copy(g_fBotStage1Goal[i], fGoal, 3);
+			eRoute = g_eBotStage1Route[i];
+
+			float fDist = GetVectorDistance(g_fBotOrigin[i], fGoal);
+			bool bAdvanceStage2 = false;
+
+			if (iTeam == CS_TEAM_T && g_bBotHasStage2[i] && g_bTExecuteTriggered && g_eBotRole[i] != ROLE_LURKER)
+				bAdvanceStage2 = true;
+			else if (iTeam == CS_TEAM_CT && g_bBotHasStage2[i] && (g_eBotRole[i] == ROLE_CT_PUSHER || g_eBotRole[i] == ROLE_CT_MID) && fNow >= g_fCTPushEndTime)
+				bAdvanceStage2 = true;
+			else if (fDist < 220.0)
+			{
+				if (!g_bBotHasStage2[i])
+				{
+					// 单阶段战术已到达最终目标，释放给原生 CCSBot 接管架枪/下包
+					g_iBotTacticStage[i] = 0;
+					continue;
+				}
+				else if (g_eBotRole[i] == ROLE_CT_FLANKER)
+				{
+					bAdvanceStage2 = true;
+				}
+				else
+				{
+					// 双阶段战术提前到达集合/等待点：清零停滞计数并原地等待执行信号
+					g_iTacticStall[i] = 0;
+					g_fTacticLastDist[i] = fDist;
+					continue;
+				}
+			}
+
+			if (bAdvanceStage2)
+			{
+				g_iBotTacticStage[i] = 2;
+				g_fTacticLastDist[i] = 0.0;
+				g_iTacticStall[i] = 0;
+				if (g_eBotRole[i] == ROLE_FAKE_WAIT || g_eBotRole[i] == ROLE_LURKER)
+					SetDisposition(i, ENGAGE_AND_INVESTIGATE);
+				Array_Copy(g_fBotStage2Goal[i], fGoal, 3);
+				eRoute = g_eBotStage2Route[i];
+			}
+		}
+		else
+		{
+			Array_Copy(g_fBotStage2Goal[i], fGoal, 3);
+			eRoute = g_eBotStage2Route[i];
+			if (GetVectorDistance(g_fBotOrigin[i], fGoal) < 260.0)
+			{
+				g_iBotTacticStage[i] = 0;
+				continue;
+			}
+		}
+
+		// 停滞自释放保护：连续 3 次（~4.5s）距离没缩短 48 码，立刻交还原生 AI
+		float fCurDist = GetVectorDistance(g_fBotOrigin[i], fGoal);
+		if (g_fTacticLastDist[i] <= 0.0)
+		{
+			g_fTacticLastDist[i] = fCurDist;
+		}
+		else if (g_fTacticLastDist[i] - fCurDist < 48.0)
+		{
+			if (++g_iTacticStall[i] >= 3)
+			{
+				g_iBotTacticStage[i] = 0;
+				continue;
+			}
+		}
+		else
+		{
+			g_iTacticStall[i] = 0;
+			g_fTacticLastDist[i] = fCurDist;
+		}
+
+		SmartBotMoveTo(i, fGoal, eRoute, 1.5);
+	}
+
+	return Plugin_Continue;
+}
+
+public Action Command_TacticsStatus(int iClient, int iArgs)
+{
+	bool bShowAll = false;
+	if (iArgs >= 1)
+	{
+		char szArg[16];
+		GetCmdArg(1, szArg, sizeof(szArg));
+		if (StrEqual(szArg, "all", false))
+			bShowAll = true;
+	}
+
+	char szTName[64], szCTName[64];
+	GetTPlaybookName(g_eTPlaybook, szTName, sizeof(szTName));
+	GetCTPlaybookName(g_eCTPlaybook, szCTName, sizeof(szCTName));
+
+	int iCallerTeam = (iClient >= 1 && iClient <= MaxClients) ? GetClientTeam(iClient) : 0;
+	if (iClient == 0 || bShowAll)
+	{
+		ReplyToCommand(iClient, "[bot_tactics] enable=%d map_loaded=%d T=[%s] CT=[%s]",
+			g_cvEnableTactics.IntValue, g_bTacticsMapLoaded ? 1 : 0, szTName, szCTName);
+	}
+	else if (iCallerTeam == CS_TEAM_T)
+	{
+		ReplyToCommand(iClient, "[bot_tactics] 己方 T 剧本: %s", szTName);
+	}
+	else if (iCallerTeam == CS_TEAM_CT)
+	{
+		ReplyToCommand(iClient, "[bot_tactics] 己方 CT 剧本: %s", szCTName);
+	}
+
+	return Plugin_Handled;
 }
