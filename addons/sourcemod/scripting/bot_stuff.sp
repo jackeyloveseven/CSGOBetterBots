@@ -215,10 +215,24 @@ enum BotRole
 	ROLE_CT_FLANKER
 }
 
+const int TACTIC_MAX_VARIANTS = 4;
+
 float g_fTacticPts[view_as<int>(TP_COUNT)][3];
 bool g_bHasTacticPt[view_as<int>(TP_COUNT)];
+float g_fTacticVariants[view_as<int>(TP_COUNT)][TACTIC_MAX_VARIANTS][3];
+int g_iTacticVariantCount[view_as<int>(TP_COUNT)];
 bool g_bTacticsMapLoaded;
 int g_iSiteAIdx = 0; // 0: g_fSiteA=A, g_fSiteB=B; 1: 反之（由 t_a_main 自动校验）
+
+bool g_bHasProPriors;
+int g_iTWeightsFull[10];
+int g_iTWeightsLow[10];
+int g_iCTWeightsFull[7];
+int g_iCTWeightsLow[7];
+float g_fProExecDelayMin = 14.0;
+float g_fProExecDelayMax = 24.0;
+char g_szProPriorSource[64];
+int g_iLoadedVariantTotal;
 
 TPlaybook g_eTPlaybook = TPLAY_NONE;
 TPlaybook g_eLastTPlaybook = TPLAY_NONE;
@@ -4117,12 +4131,58 @@ public bool TraceFilter_IgnoreSelf(int iEntity, int iContentsMask, any iData)
 // AI 回合战术导演与对枪变招系统
 // =====================================================================
 
+bool ParseIntWeights(const char[] szLine, int[] iOut, int iExpectedCount)
+{
+	char szParts[12][16];
+	int iFound = ExplodeString(szLine, " ", szParts, sizeof(szParts), sizeof(szParts[]));
+	if (iFound < iExpectedCount)
+		return false;
+
+	int iSum = 0;
+	for (int i = 0; i < iExpectedCount; i++)
+	{
+		int v = StringToInt(szParts[i]);
+		if (v < 0)
+			v = 0;
+		iOut[i] = v;
+		iSum += v;
+	}
+	return (iSum > 0);
+}
+
+int RollWeightedIndex(const int[] iWeights, int iCount)
+{
+	int iTotal = 0;
+	for (int i = 0; i < iCount; i++)
+		iTotal += iWeights[i];
+	if (iTotal <= 0)
+		return Math_GetRandomInt(0, iCount - 1);
+
+	int iRoll = Math_GetRandomInt(1, iTotal);
+	int iAcc = 0;
+	for (int i = 0; i < iCount; i++)
+	{
+		iAcc += iWeights[i];
+		if (iRoll <= iAcc)
+			return i;
+	}
+	return iCount - 1;
+}
+
 void LoadMapTactics(const char[] szMap)
 {
 	g_bTacticsMapLoaded = false;
 	g_iSiteAIdx = 0;
+	g_bHasProPriors = false;
+	g_fProExecDelayMin = 14.0;
+	g_fProExecDelayMax = 24.0;
+	g_szProPriorSource[0] = '\0';
+	g_iLoadedVariantTotal = 0;
 	for (int i = 0; i < view_as<int>(TP_COUNT); i++)
+	{
 		g_bHasTacticPt[i] = false;
+		g_iTacticVariantCount[i] = 0;
+	}
 
 	char szPath[PLATFORM_MAX_PATH];
 	BuildPath(Path_SM, szPath, sizeof(szPath), "configs/bot_tactics.cfg");
@@ -4149,9 +4209,70 @@ void LoadMapTactics(const char[] szMap)
 		if (!IsTinyVec(fVec))
 		{
 			Array_Copy(fVec, g_fTacticPts[i], 3);
+			Array_Copy(fVec, g_fTacticVariants[i][0], 3);
+			g_iTacticVariantCount[i] = 1;
 			g_bHasTacticPt[i] = true;
 			iLoaded++;
 		}
+	}
+
+	if (hKv.JumpToKey("pro_priors"))
+	{
+		char szTF[128], szTL[128], szCTF[96], szCTL[96];
+		hKv.GetString("source", g_szProPriorSource, sizeof(g_szProPriorSource), "CounterStrike-25K");
+		hKv.GetString("t_weights_full", szTF, sizeof(szTF), "");
+		hKv.GetString("t_weights_low", szTL, sizeof(szTL), "");
+		hKv.GetString("ct_weights_full", szCTF, sizeof(szCTF), "");
+		hKv.GetString("ct_weights_low", szCTL, sizeof(szCTL), "");
+		float fMin = hKv.GetFloat("exec_delay_min", 14.0);
+		float fMax = hKv.GetFloat("exec_delay_max", 24.0);
+		if (fMin >= 8.0 && fMax > fMin && fMax <= 32.0)
+		{
+			g_fProExecDelayMin = fMin;
+			g_fProExecDelayMax = fMax;
+		}
+		if (ParseIntWeights(szTF, g_iTWeightsFull, 10)
+			&& ParseIntWeights(szTL, g_iTWeightsLow, 10)
+			&& ParseIntWeights(szCTF, g_iCTWeightsFull, 7)
+			&& ParseIntWeights(szCTL, g_iCTWeightsLow, 7))
+		{
+			g_bHasProPriors = true;
+		}
+		hKv.GoBack();
+	}
+
+	if (hKv.JumpToKey("variants"))
+	{
+		char szVarKey[48];
+		for (int i = 0; i < view_as<int>(TP_COUNT); i++)
+		{
+			if (!g_bHasTacticPt[i])
+				continue;
+			for (int v = 1; v < TACTIC_MAX_VARIANTS; v++)
+			{
+				FormatEx(szVarKey, sizeof(szVarKey), "%s_%d", szKeys[i], v);
+				float fVar[3];
+				hKv.GetVector(szVarKey, fVar, NULL_VECTOR);
+				if (IsTinyVec(fVar))
+					continue;
+				if (TR_PointOutsideWorld(fVar))
+					continue;
+
+				float fGroundZ;
+				if (GetGroundHeightNative(fVar, fGroundZ) && FloatAbs(fGroundZ - fVar[2]) <= 64.0)
+				{
+					fVar[2] = fGroundZ + 4.0;
+					int iSlot = g_iTacticVariantCount[i];
+					if (iSlot < TACTIC_MAX_VARIANTS)
+					{
+						Array_Copy(fVar, g_fTacticVariants[i][iSlot], 3);
+						g_iTacticVariantCount[i]++;
+						g_iLoadedVariantTotal++;
+					}
+				}
+			}
+		}
+		hKv.GoBack();
 	}
 	delete hKv;
 
@@ -4166,7 +4287,8 @@ void LoadMapTactics(const char[] szMap)
 			g_iSiteAIdx = 1;
 	}
 
-	LogMessage("[bot_tactics] %s 加载 %d/%d 个战术锚点 (siteA_idx=%d)", szMap, iLoaded, view_as<int>(TP_COUNT), g_iSiteAIdx);
+	LogMessage("[bot_tactics] %s 加载 %d/%d 锚点 (+%d 职业站位变体, pro_priors=%d, siteA_idx=%d)",
+		szMap, iLoaded, view_as<int>(TP_COUNT), g_iLoadedVariantTotal, g_bHasProPriors ? 1 : 0, g_iSiteAIdx);
 }
 
 void GetRealSitePos(int iSite, float fOut[3])
@@ -4184,7 +4306,16 @@ bool GetTacticPointOrSite(TacticPoint ePt, int iFallbackSite, float fOut[3])
 	int iIdx = view_as<int>(ePt);
 	if (g_bHasTacticPt[iIdx])
 	{
-		Array_Copy(g_fTacticPts[iIdx], fOut, 3);
+		int iVarCnt = g_iTacticVariantCount[iIdx];
+		if (iVarCnt > 1)
+		{
+			int iChoice = Math_GetRandomInt(0, iVarCnt - 1);
+			Array_Copy(g_fTacticVariants[iIdx][iChoice], fOut, 3);
+		}
+		else
+		{
+			Array_Copy(g_fTacticPts[iIdx], fOut, 3);
+		}
 		return true;
 	}
 	if (g_bSitesReady)
@@ -4280,23 +4411,30 @@ TPlaybook PickTPlaybook(int iAvgMoney, int iHalfRound)
 
 	for (int attempt = 0; attempt < 6; attempt++)
 	{
-		int iRoll = Math_GetRandomInt(1, 100);
 		bool bSiteA = (Math_GetRandomInt(0, 1) == 0);
-
-		if (bLowBuy)
+		if (g_bHasProPriors)
 		{
-			if (iRoll <= 50)      ePick = bSiteA ? TPLAY_RUSH_A : TPLAY_RUSH_B;
-			else if (iRoll <= 75) ePick = bSiteA ? TPLAY_SPLIT_A : TPLAY_SPLIT_B;
-			else if (iRoll <= 90) ePick = bSiteA ? TPLAY_FAKE_A_TO_B : TPLAY_FAKE_B_TO_A;
-			else                  ePick = bSiteA ? TPLAY_LURK_A : TPLAY_LURK_B;
+			int iIdx = RollWeightedIndex(bLowBuy ? g_iTWeightsLow : g_iTWeightsFull, 10);
+			ePick = view_as<TPlaybook>(iIdx + 1);
 		}
 		else
 		{
-			if (iRoll <= 15)      ePick = bSiteA ? TPLAY_RUSH_A : TPLAY_RUSH_B;
-			else if (iRoll <= 40) ePick = bSiteA ? TPLAY_DEFAULT_A : TPLAY_DEFAULT_B;
-			else if (iRoll <= 65) ePick = bSiteA ? TPLAY_SPLIT_A : TPLAY_SPLIT_B;
-			else if (iRoll <= 85) ePick = bSiteA ? TPLAY_FAKE_A_TO_B : TPLAY_FAKE_B_TO_A;
-			else                  ePick = bSiteA ? TPLAY_LURK_A : TPLAY_LURK_B;
+			int iRoll = Math_GetRandomInt(1, 100);
+			if (bLowBuy)
+			{
+				if (iRoll <= 50)      ePick = bSiteA ? TPLAY_RUSH_A : TPLAY_RUSH_B;
+				else if (iRoll <= 75) ePick = bSiteA ? TPLAY_SPLIT_A : TPLAY_SPLIT_B;
+				else if (iRoll <= 90) ePick = bSiteA ? TPLAY_FAKE_A_TO_B : TPLAY_FAKE_B_TO_A;
+				else                  ePick = bSiteA ? TPLAY_LURK_A : TPLAY_LURK_B;
+			}
+			else
+			{
+				if (iRoll <= 15)      ePick = bSiteA ? TPLAY_RUSH_A : TPLAY_RUSH_B;
+				else if (iRoll <= 40) ePick = bSiteA ? TPLAY_DEFAULT_A : TPLAY_DEFAULT_B;
+				else if (iRoll <= 65) ePick = bSiteA ? TPLAY_SPLIT_A : TPLAY_SPLIT_B;
+				else if (iRoll <= 85) ePick = bSiteA ? TPLAY_FAKE_A_TO_B : TPLAY_FAKE_B_TO_A;
+				else                  ePick = bSiteA ? TPLAY_LURK_A : TPLAY_LURK_B;
+			}
 		}
 
 		// 若当前地图无战术锚点，只保留 Rush 剧本即可正常跑
@@ -4316,25 +4454,33 @@ CTPlaybook PickCTPlaybook(int iAvgMoney, int iHalfRound)
 
 	for (int attempt = 0; attempt < 6; attempt++)
 	{
-		int iRoll = Math_GetRandomInt(1, 100);
-		if (bLowBuy)
+		if (g_bHasProPriors)
 		{
-			if (iRoll <= 22)      ePick = CTPLAY_STACK_A;
-			else if (iRoll <= 45) ePick = CTPLAY_STACK_B;
-			else if (iRoll <= 55) ePick = CTPLAY_PUSH_A;
-			else if (iRoll <= 65) ePick = CTPLAY_PUSH_MID;
-			else if (iRoll <= 75) ePick = CTPLAY_PUSH_B;
-			else                  ePick = CTPLAY_STANDARD;
+			int iIdx = RollWeightedIndex(bLowBuy ? g_iCTWeightsLow : g_iCTWeightsFull, 7);
+			ePick = view_as<CTPlaybook>(iIdx + 1);
 		}
 		else
 		{
-			if (iRoll <= 30)      ePick = CTPLAY_STANDARD;
-			else if (iRoll <= 40) ePick = CTPLAY_PUSH_A;
-			else if (iRoll <= 50) ePick = CTPLAY_PUSH_MID;
-			else if (iRoll <= 60) ePick = CTPLAY_PUSH_B;
-			else if (iRoll <= 85) ePick = CTPLAY_MID_CONTEST;
-			else if (iRoll <= 92) ePick = CTPLAY_STACK_A;
-			else                  ePick = CTPLAY_STACK_B;
+			int iRoll = Math_GetRandomInt(1, 100);
+			if (bLowBuy)
+			{
+				if (iRoll <= 22)      ePick = CTPLAY_STACK_A;
+				else if (iRoll <= 45) ePick = CTPLAY_STACK_B;
+				else if (iRoll <= 55) ePick = CTPLAY_PUSH_A;
+				else if (iRoll <= 65) ePick = CTPLAY_PUSH_MID;
+				else if (iRoll <= 75) ePick = CTPLAY_PUSH_B;
+				else                  ePick = CTPLAY_STANDARD;
+			}
+			else
+			{
+				if (iRoll <= 30)      ePick = CTPLAY_STANDARD;
+				else if (iRoll <= 40) ePick = CTPLAY_PUSH_A;
+				else if (iRoll <= 50) ePick = CTPLAY_PUSH_MID;
+				else if (iRoll <= 60) ePick = CTPLAY_PUSH_B;
+				else if (iRoll <= 85) ePick = CTPLAY_MID_CONTEST;
+				else if (iRoll <= 92) ePick = CTPLAY_STACK_A;
+				else                  ePick = CTPLAY_STACK_B;
+			}
 		}
 
 		if (!g_bTacticsMapLoaded && (ePick == CTPLAY_PUSH_A || ePick == CTPLAY_PUSH_MID || ePick == CTPLAY_PUSH_B || ePick == CTPLAY_MID_CONTEST))
@@ -4402,7 +4548,7 @@ void PlanRoundTactics()
 			bool bToA = (g_eTPlaybook == TPLAY_DEFAULT_A);
 			float fSite[3];
 			Array_Copy(bToA ? fSiteA : fSiteB, fSite, 3);
-			g_fTExecuteTime = g_fRoundStart + fFreeze + Math_GetRandomFloat(16.0, 24.0);
+			g_fTExecuteTime = g_fRoundStart + fFreeze + (g_bHasProPriors ? Math_GetRandomFloat(g_fProExecDelayMin, g_fProExecDelayMax) : Math_GetRandomFloat(16.0, 24.0));
 			for (int i = 0; i < iTCount; i++)
 			{
 				float fHold[3];
@@ -4418,7 +4564,9 @@ void PlanRoundTactics()
 			bool bToA = (g_eTPlaybook == TPLAY_SPLIT_A);
 			float fSite[3];
 			Array_Copy(bToA ? fSiteA : fSiteB, fSite, 3);
-			g_fTExecuteTime = g_fRoundStart + fFreeze + Math_GetRandomFloat(12.0, 18.0);
+			float fSplitMin = g_bHasProPriors ? ((g_fProExecDelayMin - 3.0 > 9.0) ? (g_fProExecDelayMin - 3.0) : 9.0) : 12.0;
+			float fSplitMax = g_bHasProPriors ? ((g_fProExecDelayMax - 4.0 > fSplitMin + 3.0) ? (g_fProExecDelayMax - 4.0) : (fSplitMin + 3.0)) : 18.0;
+			g_fTExecuteTime = g_fRoundStart + fFreeze + Math_GetRandomFloat(fSplitMin, fSplitMax);
 			for (int i = 0; i < iTCount; i++)
 			{
 				if (i < 2)
@@ -4434,7 +4582,9 @@ void PlanRoundTactics()
 			Array_Copy(bFakeA ? fSiteB : fSiteA, fRealSite, 3);
 			Array_Copy(bFakeA ? fAMain : fBMain, fFakePt, 3);
 			Array_Copy(bFakeA ? fBMain : fAMain, fWaitPt, 3);
-			g_fTExecuteTime = g_fRoundStart + fFreeze + Math_GetRandomFloat(14.0, 20.0);
+			float fFakeMin = g_bHasProPriors ? ((g_fProExecDelayMin - 1.5 > 10.0) ? (g_fProExecDelayMin - 1.5) : 10.0) : 14.0;
+			float fFakeMax = g_bHasProPriors ? ((g_fProExecDelayMax - 2.0 > fFakeMin + 3.0) ? (g_fProExecDelayMax - 2.0) : (fFakeMin + 3.0)) : 20.0;
+			g_fTExecuteTime = g_fRoundStart + fFreeze + Math_GetRandomFloat(fFakeMin, fFakeMax);
 			for (int i = 0; i < iTCount; i++)
 			{
 				// 下标 0（带包者优先）一定进静步等待真攻组；最后 2 名做佯攻组
@@ -4704,8 +4854,10 @@ public Action Command_TacticsStatus(int iClient, int iArgs)
 	int iCallerTeam = (iClient >= 1 && iClient <= MaxClients) ? GetClientTeam(iClient) : 0;
 	if (iClient == 0 || bShowAll)
 	{
-		ReplyToCommand(iClient, "[bot_tactics] enable=%d map_loaded=%d T=[%s] CT=[%s]",
-			g_cvEnableTactics.IntValue, g_bTacticsMapLoaded ? 1 : 0, szTName, szCTName);
+		ReplyToCommand(iClient, "[bot_tactics] enable=%d map_loaded=%d pro_priors=%d(%s) variants=%d exec=%.1f-%.1fs T=[%s] CT=[%s]",
+			g_cvEnableTactics.IntValue, g_bTacticsMapLoaded ? 1 : 0, g_bHasProPriors ? 1 : 0,
+			g_szProPriorSource[0] ? g_szProPriorSource : "none",
+			g_iLoadedVariantTotal, g_fProExecDelayMin, g_fProExecDelayMax, szTName, szCTName);
 	}
 	else if (iCallerTeam == CS_TEAM_T)
 	{

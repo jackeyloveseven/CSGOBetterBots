@@ -167,3 +167,13 @@ CS:GO Legacy 的二进制已经永久冻结（不再更新签名），且实测�
    - 剥离中文硬编码，通过 `translations/` 与开关 ConVar 暴露 T/CT 回合剧本、C4 不分配给诱饵/老六、CT 绕后回防、多样化交火身法与受伤换位。
 3. **PR #3（C++ Extension / `PathCost` 注入，长期王牌）**：
    - 基于 `server.dll` 逆向的零拷贝 `TheNavMesh` 读取与 `PathCost` 动态寻路加权。
+
+---
+
+## 7. 职业数据蒸馏接入（CounterStrike-25K → `bot_tactics.cfg` + `bot_stuff.sp`）
+
+为解决手写战术权重过于均匀、每条线路仅 1 个静态锚点的问题，已新建独立开源工具仓库 **[`jackeyloveseven/cs-pro-tactics-distiller`](https://github.com/jackeyloveseven/cs-pro-tactics-distiller)**，离线对 NeurIPS 2026 **CounterStrike-25K**（`1k` release，8 张竞技图共 318 场 / 6,508 个职业回合）执行「零视频下载」的 DuckDB 统计蒸馏：
+
+1. **分图 × 分经济战术先验（`pro_priors`）**：按 `full_buy` 与 `low_buy` 分别标定 10 套 T 剧本与 7 套 CT 剧本权重（总和=100），并按各图真实 `p25..median` 爆弹时间自动缩放 `exec_delay_min..exec_delay_max`（如 `de_ancient` 13.5–21.2s、`de_overpass` 21.4–28.0s）。
+2. **多锚点职业站位簇（`variants`，共 171 个）**：基于 64Hz 职业坐标在已验证基线锚点 450u 范围内做 K-Means 聚类（每点至少 15 样本、间距 ≥ 90u）。
+3. **跨代地图地面校验（`LoadMapTactics`）**：[bot_stuff.sp](file:///d:/Program%20Files%20(x86)/Steam/steamapps/common/csgo%20legacy/csgo/addons/sourcemod/scripting/bot_stuff.sp) 读入变体坐标时自动执行 `!TR_PointOutsideWorld()` 与 `GetGroundHeightNative()`（`|dz| <= 64u`）贴地校验，彻底规避 CS2 ↔ CS:GO Legacy 局部掩体差异导致的卡墙，运行时 CPU 增量接近 **0%**。

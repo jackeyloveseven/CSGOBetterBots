@@ -54,3 +54,13 @@ The BotProfile.db has it's values taken from [this BotProfile](https://gamebanan
 All the current BOT grenade lineups and some wallbang line ups are thanks to [Rxpev](https://steamcommunity.com/id/rxpev/).
 
 This repo also has all the team logos I use with my BOTs, but the NavMeshes I have are in [this repo](https://github.com/manicogaming/NavMeshes).
+
+---
+
+# Pro Tactical Priors (CounterStrike-25K)
+
+In the `perf-fixes-and-improvements` branch, BOTs now inherit **real professional map-specific CT/T playbooks, economy-conditioned probabilities, execute timing windows, and 171 K-Means waypoint clusters** distilled offline from **6,508 pro rounds across 8 competitive maps** in the NeurIPS 2026 [**CounterStrike-25K**](https://huggingface.co/datasets/ArnieRamesh/CounterStrike-Dataset) dataset:
+
+- **Distillation Pipeline & Open-Source Tooling**: [**`jackeyloveseven/cs-pro-tactics-distiller`**](https://github.com/jackeyloveseven/cs-pro-tactics-distiller) — streams structured Parquet tables via DuckDB with zero video downloads and exports drop-in `addons/sourcemod/configs/bot_tactics.cfg`.
+- **Zero Extra Runtime CPU**: `bot_stuff.sp` loads per-map `pro_priors` & `variants` at map start, validates every waypoint against CS:GO Legacy world geometry via `TR_PointOutsideWorld` + `GetGroundHeightNative`, and samples pro micro-positions without any neural inference overhead.
+- **CPU & 32-bit Stability Fixes**: Also includes 1-tick `head_0` bone caching, O(1) crate lookup & `sm_botinv_skin_pool_size` in `bot_inventory.sp`, grenade simulation culling, and Source 1 RE documentation in [`docs/`](docs/OPTIMIZATION_AND_CHALLENGES.md).
