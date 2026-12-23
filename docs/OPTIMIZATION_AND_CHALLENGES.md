@@ -177,3 +177,21 @@ CS:GO Legacy 的二进制已经永久冻结（不再更新签名），且实测�
 1. **分图 × 分经济战术先验（`pro_priors`）**：按 `full_buy` 与 `low_buy` 分别标定 10 套 T 剧本与 7 套 CT 剧本权重（总和=100），并按各图真实 `p25..median` 爆弹时间自动缩放 `exec_delay_min..exec_delay_max`（如 `de_ancient` 13.5–21.2s、`de_overpass` 21.4–28.0s）。
 2. **多锚点职业站位簇（`variants`，共 171 个）**：基于 64Hz 职业坐标在已验证基线锚点 450u 范围内做 K-Means 聚类（每点至少 15 样本、间距 ≥ 90u）。
 3. **跨代地图地面校验（`LoadMapTactics`）**：[bot_stuff.sp](file:///d:/Program%20Files%20(x86)/Steam/steamapps/common/csgo%20legacy/csgo/addons/sourcemod/scripting/bot_stuff.sp) 读入变体坐标时自动执行 `!TR_PointOutsideWorld()` 与 `GetGroundHeightNative()`（`|dz| <= 64u`）贴地校验，彻底规避 CS2 ↔ CS:GO Legacy 局部掩体差异导致的卡墙，运行时 CPU 增量接近 **0%**。
+
+---
+
+## 8. 2026-12-23 20:02 闪退复盘与队友中文语音报点
+
+### 8.1 `2026-12-23 20:02` 闪退复盘与 `bot_inventory.sp` 守卫补齐
+- **转储取证**（`crash_csgo.exe_20261223200245_1.dmp`，`de_inferno`，Uptime `1455.2s` / 24.25m）：
+  - `freeVirtualMem = 661.34 MB`（已彻底排除 4GB VA OOM）；
+  - 真实崩溃点为 `0xc0000005`（读取 `0x0000037c`）位于 `metamod.2.csgo.dll+0x9df3`（`CSourceHookImpl::EndContext` 上下文栈下溢归 0），调用源为 `sourcemod.2.csgo.dll+0x10a2a`（`GameFrame` 收尾）；
+  - 检查 PE 版本确认当前 `metamod.2.csgo.dll` 为 **`2.0.0-dev+1389`**（与 CS2 共享开发主干，而非 CS:GO 传统 1.11/1.12 稳定分支）。
+- **代码加固**：补齐 [bot_inventory.sp](file:///d:/Program%20Files%20(x86)/Steam/steamapps/common/csgo%20legacy/csgo/addons/sourcemod/scripting/bot_inventory.sp) 中 `OnTakeDamageAlive` 与 `Timer_MapWeaponEquipped` 两处遗漏的 `!IsFakeClient` 守卫并重新编译（`SPCOMP_EXIT=0`）。
+- **后续观察点**：若后续仍偶发 `metamod.2.csgo.dll+0x9df3`，建议将 `addons/metamod/bin/metamod.2.csgo.dll` 替换为 CS:GO Source 1 稳定版 `1.11` / `1.12`。
+
+### 8.2 队友阵亡中文语音报点系统（`bot_death_report.sp` v2.0）
+- **分图中文俗称消歧**：结合地图名与 `m_szLastPlaceName` 精准区分同英文名不同俗称（如 Mirage `Catwalk→B小` vs Dust2 `Catwalk→A小`、Mirage `Apartments→B二楼` vs Inferno `Apartments→A二楼`、以及 `VIP`、`跳台`、`拱门`、`铁板`、`K1秘道`、`小黑屋`、`甜甜圈`、`香蕉道`、`大坑` 等）。
+- **敌方视角与残血提醒**：优先读取击杀者所在点位，并在对方残血（`1..35 HP`）时标红提示 `大残 XX HP!`。
+- **44.1 kHz 流式语音**：共 47 个国服标准点位 × 2 组男声（`94` 个 MP3，经 `ffmpeg` 转码为 `44100 Hz / mono / 128 kbps`），通过 `*bot_callouts/<key>_v<1|2>.mp3` 磁盘流式播放（`1.2s` 防叠音冷却）。
+- **常用控制台指令**：`sm_callout_test [key]`、`sm_callout_volume 0.85`、`sm_callout_voice 1/0`、`sm_callout_teamonly 1/0`。

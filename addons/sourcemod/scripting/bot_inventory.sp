@@ -765,7 +765,8 @@ public Action OnTakeDamageAlive(int victim, int &attacker, int &iInflictor, floa
 		g_iStatTrakKills[attacker][iDefIndex]++;
 		pDynamicAttributes.SetOrAddAttributeValue(80, g_iStatTrakKills[attacker][iDefIndex]);
 		
-		SDKCall(g_hForceUpdate, attacker, -1);
+		if (!IsFakeClient(attacker))
+			SDKCall(g_hForceUpdate, attacker, -1);
 	}
 	
 	return Plugin_Continue;
@@ -827,7 +828,8 @@ public Action Timer_MapWeaponEquipped(Handle hTimer, DataPack hPack)
 	SetEntProp(iWeapon, Prop_Send, "m_OriginalOwnerXuidLow", GetBotAccountID(client));
 	SetEntProp(iWeapon, Prop_Send, "m_OriginalOwnerXuidHigh", 17825793);
 	
-	SDKCall(g_hForceUpdate, client, -1);
+	if (!IsFakeClient(client))
+		SDKCall(g_hForceUpdate, client, -1);
 	
 	return Plugin_Stop;
 }
